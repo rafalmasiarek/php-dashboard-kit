@@ -76,7 +76,13 @@
 
 *class* — `rafalmasiarek\DashboardKit\Cache\CachingPdo` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L26)
 
-PDO subclass that caches SELECT query results with tag-based invalidation. Drop-in replacement for PDO: type-compatible (extends PDO), registered as PDO::class in the DI container. All prepared statements automatically become CachingStatement instances via PDO::ATTR_STATEMENT_CLASS. exec() is overridden to invalidate tagged cache entries after data-modifying statements that bypass prepare/execute (e.g. raw INSERT/UPDATE/DELETE strings). The backing driver must be constructed against a separate raw PDO connection ('pdo.raw' in the container) to avoid a circular dependency — the driver itself queries _query_cache, which is already excluded from caching in CachingStatement (SYSTEM_TABLES).
+PDO subclass that caches SELECT query results with tag-based invalidation.
+
+Drop-in replacement for PDO: type-compatible (extends PDO), registered as PDO::class in the DI container. All prepared statements automatically become CachingStatement instances via PDO::ATTR_STATEMENT_CLASS.
+
+exec() is overridden to invalidate tagged cache entries after data-modifying statements that bypass prepare/execute (e.g. raw INSERT/UPDATE/DELETE strings).
+
+The backing driver must be constructed against a separate raw PDO connection ('pdo.raw' in the container) to avoid a circular dependency — the driver itself queries _query_cache, which is already excluded from caching in CachingStatement (SYSTEM_TABLES).
 
 extends `PDO`
 
@@ -130,7 +136,11 @@ public function __construct(string $dsn, string $username, string $password, arr
 public function table(string $name): string
 ```
 
-Returns the prefixed table name for use in raw SQL queries. Use this in every handler that builds SQL manually so that the configured table prefix is applied consistently: $db->prepare("SELECT * FROM `" . $db->table('short_links') . "` WHERE ...") When no prefix is configured, the name is returned as-is.
+Returns the prefixed table name for use in raw SQL queries.
+
+Use this in every handler that builds SQL manually so that the configured table prefix is applied consistently: $db->prepare("SELECT * FROM `" . $db->table('short_links') . "` WHERE ...")
+
+When no prefix is configured, the name is returned as-is.
 
 | Param | Type | Description |
 |---|---|---|
@@ -151,7 +161,11 @@ Returns the prefixed table name for use in raw SQL queries. Use this in every ha
 public function exec(string $statement): int|false
 ```
 
-Executes a raw SQL statement and invalidates cache entries for write statements. DDL statements (CREATE, ALTER, DROP) are executed unchanged; they are not detected as writes and do not trigger invalidation. When a transaction is active, dirty table names are accumulated in TransactionState rather than invalidated immediately; CachingPdo::commit() flushes them once the transaction is durably written.
+Executes a raw SQL statement and invalidates cache entries for write statements.
+
+DDL statements (CREATE, ALTER, DROP) are executed unchanged; they are not detected as writes and do not trigger invalidation.
+
+When a transaction is active, dirty table names are accumulated in TransactionState rather than invalidated immediately; CachingPdo::commit() flushes them once the transaction is durably written.
 
 | Param | Type | Description |
 |---|---|---|
@@ -172,7 +186,9 @@ Executes a raw SQL statement and invalidates cache entries for write statements.
 public function beginTransaction(): bool
 ```
 
-Starts a PDO transaction and enables transaction-mode on the shared state. While the transaction is active, CachingStatement will bypass the query cache on reads and accumulate write table names in TransactionState::$dirtyTables rather than invalidating immediately.
+Starts a PDO transaction and enables transaction-mode on the shared state.
+
+While the transaction is active, CachingStatement will bypass the query cache on reads and accumulate write table names in TransactionState::$dirtyTables rather than invalidating immediately.
 
 **Returns:** `bool`
 
@@ -189,7 +205,9 @@ Starts a PDO transaction and enables transaction-mode on the shared state. While
 public function commit(): bool
 ```
 
-Commits the active transaction and invalidates cache entries for all tables written during it. Invalidation is deferred until commit so that concurrent readers only see the cache purge after the transaction is durably written, not mid-flight.
+Commits the active transaction and invalidates cache entries for all tables written during it.
+
+Invalidation is deferred until commit so that concurrent readers only see the cache purge after the transaction is durably written, not mid-flight.
 
 **Returns:** `bool`
 
@@ -206,7 +224,9 @@ Commits the active transaction and invalidates cache entries for all tables writ
 public function rollBack(): bool
 ```
 
-Rolls back the active transaction and discards accumulated dirty-table tracking. No invalidation is issued — rolled-back writes never reached the DB, so cached SELECT results remain valid and no cache purge is needed.
+Rolls back the active transaction and discards accumulated dirty-table tracking.
+
+No invalidation is issued — rolled-back writes never reached the DB, so cached SELECT results remain valid and no cache purge is needed.
 
 **Returns:** `bool`
 
@@ -216,7 +236,13 @@ Rolls back the active transaction and discards accumulated dirty-table tracking.
 
 *final class* — `rafalmasiarek\DashboardKit\Cache\CachingStatement` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L32)
 
-PDOStatement subclass that transparently caches SELECT results using tag-based invalidation. Instantiated automatically by CachingPdo via PDO::ATTR_STATEMENT_CLASS. Never constructed directly. Behaviour per statement type: SELECT  — checks the driver before executing; on miss, executes and caches the fetchAll() result keyed by sql + params (no version embedding). WRITE   — executes normally, then invalidates all cache entries tagged with the affected table names. SYSTEM  — queries touching _query_cache or _schema_state are always passed through to PDO unchanged (no caching, no invalidation). TRANSACTION-ACTIVE — bypasses cache entirely; write table names are appended to TransactionState::$dirtyTables for deferred invalidation on commit. Only fetchAll() results are cached. fetch() and fetchColumn() always hit the DB. The cache key is md5(sql + params) — no version numbers embedded. Invalidation is tag-driven: a write to table T deletes every entry tagged with T.
+PDOStatement subclass that transparently caches SELECT results using tag-based invalidation.
+
+Instantiated automatically by CachingPdo via PDO::ATTR_STATEMENT_CLASS. Never constructed directly.
+
+Behaviour per statement type: SELECT  — checks the driver before executing; on miss, executes and caches the fetchAll() result keyed by sql + params (no version embedding). WRITE   — executes normally, then invalidates all cache entries tagged with the affected table names. SYSTEM  — queries touching _query_cache or _schema_state are always passed through to PDO unchanged (no caching, no invalidation). TRANSACTION-ACTIVE — bypasses cache entirely; write table names are appended to TransactionState::$dirtyTables for deferred invalidation on commit.
+
+Only fetchAll() results are cached. fetch() and fetchColumn() always hit the DB. The cache key is md5(sql + params) — no version numbers embedded. Invalidation is tag-driven: a write to table T deletes every entry tagged with T.
 
 extends `PDOStatement`
 
@@ -336,7 +362,9 @@ Returns cached rows on a hit, or fetches and stores them on a miss.
 private function buildKey(string $sql, array $params): string
 ```
 
-Builds a deterministic cache key from the SQL and its bound parameters. No version numbers are embedded — invalidation is handled by tag deletion rather than key rotation, so the key remains stable across writes.
+Builds a deterministic cache key from the SQL and its bound parameters.
+
+No version numbers are embedded — invalidation is handled by tag deletion rather than key rotation, so the key remains stable across writes.
 
 | Param | Type | Description |
 |---|---|---|
@@ -366,7 +394,9 @@ Resets all per-execution state before each execute() call.
 
 *final class* — `rafalmasiarek\DashboardKit\Cache\Driver\ArrayQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L19)
 
-In-memory per-request query cache driver backed by a plain PHP array. Entries exist only for the lifetime of the current request and are never persisted. Useful for tests, for reducing repeated identical queries within a single request when a persistent cache backend is unavailable, or as a first-level cache in front of a slower driver.
+In-memory per-request query cache driver backed by a plain PHP array.
+
+Entries exist only for the lifetime of the current request and are never persisted. Useful for tests, for reducing repeated identical queries within a single request when a persistent cache backend is unavailable, or as a first-level cache in front of a slower driver.
 
 implements [`QueryCacheDriverInterface`](#querycachedriverinterface)
 
@@ -464,7 +494,9 @@ Removes all entries from the in-memory store.
 
 *final class* — `rafalmasiarek\DashboardKit\Cache\Driver\NullQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L18)
 
-No-op query cache driver that never stores or returns anything. Useful in environments where caching is undesirable (e.g. CLI commands, test suites, or deployments without a suitable cache backend). Every read returns null (cache miss), and write operations are silently discarded.
+No-op query cache driver that never stores or returns anything.
+
+Useful in environments where caching is undesirable (e.g. CLI commands, test suites, or deployments without a suitable cache backend). Every read returns null (cache miss), and write operations are silently discarded.
 
 implements [`QueryCacheDriverInterface`](#querycachedriverinterface)
 
@@ -558,7 +590,11 @@ No-op flush.
 
 *final class* — `rafalmasiarek\DashboardKit\Cache\Driver\PdoQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L27)
 
-Database-backed tag-based query result cache stored in `_query_cache`. Uses a raw PDO connection (never CachingPdo) to avoid a circular dependency. The backing table is created automatically on first use if absent. Each row stores the serialized row set (payload), a JSON array of table tags, and an expiry timestamp. Invalidation deletes all rows whose tags overlap with the given set — no version counters, no stale-key accumulation. MySQL and SQLite are both supported; the driver auto-detects the engine from PDO::ATTR_DRIVER_NAME and adjusts its queries accordingly.
+Database-backed tag-based query result cache stored in `_query_cache`.
+
+Uses a raw PDO connection (never CachingPdo) to avoid a circular dependency. The backing table is created automatically on first use if absent. Each row stores the serialized row set (payload), a JSON array of table tags, and an expiry timestamp. Invalidation deletes all rows whose tags overlap with the given set — no version counters, no stale-key accumulation.
+
+MySQL and SQLite are both supported; the driver auto-detects the engine from PDO::ATTR_DRIVER_NAME and adjusts its queries accordingly.
 
 implements [`QueryCacheDriverInterface`](#querycachedriverinterface)
 
@@ -630,7 +666,9 @@ Retrieves cached rows by key if the entry exists and has not expired.
 public function set(string $key, array $rows, int $ttl, string $tags): void
 ```
 
-Stores a row set with associated tags and a time-to-live. The payload JSON embeds diagnostic metadata (version, timestamps, TTL, table list, row count, column names) alongside the rows for introspection. The tags column is stored separately as a JSON array for SQL-level filtering during invalidation.
+Stores a row set with associated tags and a time-to-live.
+
+The payload JSON embeds diagnostic metadata (version, timestamps, TTL, table list, row count, column names) alongside the rows for introspection. The tags column is stored separately as a JSON array for SQL-level filtering during invalidation.
 
 | Param | Type | Description |
 |---|---|---|
@@ -652,7 +690,9 @@ Stores a row set with associated tags and a time-to-live. The payload JSON embed
 public function invalidate(string $tags): void
 ```
 
-Deletes all cache entries tagged with any of the given table names. No-op when called with no tags, preventing accidental full-table deletes.
+Deletes all cache entries tagged with any of the given table names.
+
+No-op when called with no tags, preventing accidental full-table deletes.
 
 | Param | Type | Description |
 |---|---|---|
@@ -686,7 +726,9 @@ Removes all entries from the cache table unconditionally.
 public function prune(): int
 ```
 
-Deletes expired cache entries and returns the number of rows removed. Wire this into any scheduled task (e.g. daily cron via dashboard-kit-scheduler) to prevent unbounded table growth from naturally expiring entries that were never explicitly invalidated.
+Deletes expired cache entries and returns the number of rows removed.
+
+Wire this into any scheduled task (e.g. daily cron via dashboard-kit-scheduler) to prevent unbounded table growth from naturally expiring entries that were never explicitly invalidated.
 
 **Returns:** `int` — Number of deleted rows.
 
@@ -703,7 +745,9 @@ Deletes expired cache entries and returns the number of rows removed. Wire this 
 private function ensureTable(): void
 ```
 
-Creates or migrates the `_query_cache` table. If the table is absent, it is created with the current schema. If the table exists but is missing the `tags` column (schema from the pre-tag-based version), it is dropped and recreated. Cache data is ephemeral, so the drop is safe.
+Creates or migrates the `_query_cache` table.
+
+If the table is absent, it is created with the current schema. If the table exists but is missing the `tags` column (schema from the pre-tag-based version), it is dropped and recreated. Cache data is ephemeral, so the drop is safe.
 
 </details>
 
@@ -711,7 +755,9 @@ Creates or migrates the `_query_cache` table. If the table is absent, it is crea
 
 *interface* — `rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L17)
 
-Contract for tag-based query result cache drivers. Each SELECT result is stored under a key derived from the SQL and its bound parameters, tagged with the names of the tables the query reads. On any write to a table, the driver deletes every entry tagged with that table name — providing automatic, targeted cache invalidation without version counters.
+Contract for tag-based query result cache drivers.
+
+Each SELECT result is stored under a key derived from the SQL and its bound parameters, tagged with the names of the tables the query reads. On any write to a table, the driver deletes every entry tagged with that table name — providing automatic, targeted cache invalidation without version counters.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -731,7 +777,9 @@ Contract for tag-based query result cache drivers. Each SELECT result is stored 
 public function get(string $key): ?array
 ```
 
-Retrieves cached rows by key. Returns null on a cache miss (entry absent or expired).
+Retrieves cached rows by key.
+
+Returns null on a cache miss (entry absent or expired).
 
 | Param | Type | Description |
 |---|---|---|
@@ -752,7 +800,9 @@ Retrieves cached rows by key. Returns null on a cache miss (entry absent or expi
 public function set(string $key, array $rows, int $ttl, string $tags): void
 ```
 
-Stores a row set under the given key with the supplied tags and TTL. If an entry already exists for the key, it is overwritten.
+Stores a row set under the given key with the supplied tags and TTL.
+
+If an entry already exists for the key, it is overwritten.
 
 | Param | Type | Description |
 |---|---|---|
@@ -774,7 +824,9 @@ Stores a row set under the given key with the supplied tags and TTL. If an entry
 public function invalidate(string $tags): void
 ```
 
-Deletes all cache entries tagged with any of the given table names. Called after every write (INSERT / UPDATE / DELETE / REPLACE) outside a transaction, and once per transaction on commit with the union of all tables written during that transaction.
+Deletes all cache entries tagged with any of the given table names.
+
+Called after every write (INSERT / UPDATE / DELETE / REPLACE) outside a transaction, and once per transaction on commit with the union of all tables written during that transaction.
 
 | Param | Type | Description |
 |---|---|---|
@@ -793,7 +845,9 @@ Deletes all cache entries tagged with any of the given table names. Called after
 public function flush(): void
 ```
 
-Removes all entries from the cache store unconditionally. Useful for admin panel "clear cache" actions or test teardown.
+Removes all entries from the cache store unconditionally.
+
+Useful for admin panel "clear cache" actions or test teardown.
 
 </details>
 
@@ -801,7 +855,11 @@ Removes all entries from the cache store unconditionally. Useful for admin panel
 
 *final class* — `rafalmasiarek\DashboardKit\Cache\SqlTableExtractor` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L20)
 
-Extracts table names and write intent from a SQL statement. Tokenizer-based, no external dependencies. Handles SELECT/INSERT/UPDATE/DELETE/REPLACE including subqueries, JOIN qualifiers, comma-separated FROM lists, backtick-quoted identifiers, and qualified column references (table.column). DDL statements (CREATE, ALTER, DROP, TRUNCATE, RENAME) are detected early and returned as non-write with an empty table list, preventing misidentification of DDL keywords inside column definitions as table names or write operations.
+Extracts table names and write intent from a SQL statement.
+
+Tokenizer-based, no external dependencies. Handles SELECT/INSERT/UPDATE/DELETE/REPLACE including subqueries, JOIN qualifiers, comma-separated FROM lists, backtick-quoted identifiers, and qualified column references (table.column).
+
+DDL statements (CREATE, ALTER, DROP, TRUNCATE, RENAME) are detected early and returned as non-write with an empty table list, preventing misidentification of DDL keywords inside column definitions as table names or write operations.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -823,7 +881,9 @@ Extracts table names and write intent from a SQL statement. Tokenizer-based, no 
 public function extract(string $sql): array
 ```
 
-Extract table names and write status from a SQL statement. Join qualifiers (LEFT, INNER, OUTER, etc.) that appear before JOIN are skipped naturally because they are not in TABLE_INTRO and are treated as no-ops by the outer scanner. Subqueries are handled transparently: the scanner processes all tokens linearly, so tables inside subqueries are found when their own FROM/JOIN keywords are reached.
+Extract table names and write status from a SQL statement.
+
+Join qualifiers (LEFT, INNER, OUTER, etc.) that appear before JOIN are skipped naturally because they are not in TABLE_INTRO and are treated as no-ops by the outer scanner. Subqueries are handled transparently: the scanner processes all tokens linearly, so tables inside subqueries are found when their own FROM/JOIN keywords are reached.
 
 | Param | Type | Description |
 |---|---|---|
@@ -844,7 +904,9 @@ Extract table names and write status from a SQL statement. Join qualifiers (LEFT
 private function stripLiterals(string $sql): string
 ```
 
-Replace single- and double-quoted string literals with empty placeholders. Prevents SQL keywords inside string values from being misread as table-intro keywords (e.g. a value like "FROM users" inside a LIKE clause).
+Replace single- and double-quoted string literals with empty placeholders.
+
+Prevents SQL keywords inside string values from being misread as table-intro keywords (e.g. a value like "FROM users" inside a LIKE clause).
 
 | Param | Type | Description |
 |---|---|---|
@@ -886,7 +948,9 @@ Remove SQL line comments (--) and block comments (/* … * /).
 private function tokenize(string $sql): array
 ```
 
-Split the SQL into meaningful tokens. Matches (in priority order): 1. Backtick-quoted identifiers: `table_name` 2. Qualified references (col or tbl.col) — dot notation kept together so that `users.id` is one token and rejected by isIdentifier (dot present). 3. Parentheses and commas — structural delimiters.
+Split the SQL into meaningful tokens.
+
+Matches (in priority order): 1. Backtick-quoted identifiers: `table_name` 2. Qualified references (col or tbl.col) — dot notation kept together so that `users.id` is one token and rejected by isIdentifier (dot present). 3. Parentheses and commas — structural delimiters.
 
 | Param | Type | Description |
 |---|---|---|
@@ -928,7 +992,9 @@ Strip surrounding backticks from a token.
 private function isIdentifier(string $name): bool
 ```
 
-Return true when the (already unquoted) token is a valid table or alias name. Rejects SQL reserved words and qualified references (tokens containing a dot, which are column references like users.id).
+Return true when the (already unquoted) token is a valid table or alias name.
+
+Rejects SQL reserved words and qualified references (tokens containing a dot, which are column references like users.id).
 
 | Param | Type | Description |
 |---|---|---|
@@ -942,7 +1008,11 @@ Return true when the (already unquoted) token is a valid table or alias name. Re
 
 *final class* — `rafalmasiarek\DashboardKit\Cache\TransactionState` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/TransactionState.php#L20)
 
-Shared mutable transaction state passed between CachingPdo and CachingStatement. Acts as a coordination bag: CachingPdo sets $active on begin/commit/rollback; CachingStatement reads $active to decide whether to skip the cache and appends to $dirtyTables instead of bumping immediately. CachingPdo flushes accumulated dirty tables to TableVersionTracker on commit and discards them on rollback. Passed by object handle so mutations in CachingPdo are immediately visible in every CachingStatement prepared from the same connection.
+Shared mutable transaction state passed between CachingPdo and CachingStatement.
+
+Acts as a coordination bag: CachingPdo sets $active on begin/commit/rollback; CachingStatement reads $active to decide whether to skip the cache and appends to $dirtyTables instead of bumping immediately. CachingPdo flushes accumulated dirty tables to TableVersionTracker on commit and discards them on rollback.
+
+Passed by object handle so mutations in CachingPdo are immediately visible in every CachingStatement prepared from the same connection.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
@@ -1006,7 +1076,9 @@ public function __construct(Twig $view, Auth $auth, Flash $flash, array $userFie
 public function login(Request $request, Response $response): Response
 ```
 
-Renders the login form (GET) or processes credentials (POST). Reads a ?from= query parameter (GET) or a hidden 'from' field (POST) and redirects there after successful login instead of the default '/'. Only same-origin paths are accepted (must start with '/' but not '//').
+Renders the login form (GET) or processes credentials (POST).
+
+Reads a ?from= query parameter (GET) or a hidden 'from' field (POST) and redirects there after successful login instead of the default '/'. Only same-origin paths are accepted (must start with '/' but not '//').
 
 | Param | Type | Description |
 |---|---|---|
@@ -1028,7 +1100,9 @@ Renders the login form (GET) or processes credentials (POST). Reads a ?from= que
 public function register(Request $request, Response $response): Response
 ```
 
-Renders the registration form (GET) or creates a new account (POST). On successful registration a UUID v4 is assigned to the new user row. If password_strength is enabled the password is scored server-side before the account is created; scores below min_score are rejected with an error.
+Renders the registration form (GET) or creates a new account (POST).
+
+On successful registration a UUID v4 is assigned to the new user row. If password_strength is enabled the password is scored server-side before the account is created; scores below min_score are rejected with an error.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1072,7 +1146,9 @@ Destroys the current session and redirects to /login.
 private function sendActivationEmail(\AuthKit\User $user, Request $request): void
 ```
 
-Generates an activation token, stores it, and sends the activation email. When the mailer is not configured, only the token is stored; no email is sent.
+Generates an activation token, stores it, and sends the activation email.
+
+When the mailer is not configured, only the token is stored; no email is sent.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1106,7 +1182,11 @@ Derives the base URL (scheme + host + optional port) from the request.
 
 *class* — `rafalmasiarek\DashboardKit\Controllers\PasswordResetController` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Controllers/PasswordResetController.php#L32)
 
-Handles the forgot-password and password-reset flows. Routes (all public, no auth required): GET  /forgot-password          — render the "enter your email" form POST /forgot-password          — generate token and send reset email GET  /reset-password/{token}   — render the "choose new password" form POST /reset-password/{token}   — validate token and update password Hooks emitted: password_reset_requested (string $email) password_reset_completed (\AuthKit\User $user)
+Handles the forgot-password and password-reset flows.
+
+Routes (all public, no auth required): GET  /forgot-password          — render the "enter your email" form POST /forgot-password          — generate token and send reset email GET  /reset-password/{token}   — render the "choose new password" form POST /reset-password/{token}   — validate token and update password
+
+Hooks emitted: password_reset_requested (string $email) password_reset_completed (\AuthKit\User $user)
 
 **Depends on:** `Twig`, `Auth`, [`Flash`](#flash), `PDO`, [`HookRegistry`](#hookregistry), [`AuditLog`](#auditlog), [`MailerInterface`](#mailerinterface)
 
@@ -1178,7 +1258,9 @@ Renders the forgot-password form.
 public function request(Request $request, Response $response): Response
 ```
 
-Processes the forgot-password form. Always responds with a neutral flash to avoid revealing whether the email is registered. When the email exists: generates a token, sends the reset email (or logs the link), and emits the password_reset_requested hook.
+Processes the forgot-password form.
+
+Always responds with a neutral flash to avoid revealing whether the email is registered. When the email exists: generates a token, sends the reset email (or logs the link), and emits the password_reset_requested hook.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1200,7 +1282,9 @@ Processes the forgot-password form. Always responds with a neutral flash to avoi
 public function resetForm(Request $request, Response $response, array $args): Response
 ```
 
-Renders the reset-password form for a given token. Validates the token before rendering — redirects to /forgot-password on invalid/expired tokens.
+Renders the reset-password form for a given token.
+
+Validates the token before rendering — redirects to /forgot-password on invalid/expired tokens.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1223,7 +1307,9 @@ Renders the reset-password form for a given token. Validates the token before re
 public function reset(Request $request, Response $response, array $args): Response
 ```
 
-Processes the reset-password form. Validates token, password match and optional strength requirement, then updates the password hash directly (bypassing current-password check), invalidates all existing sessions, and emits the password_reset_completed hook.
+Processes the reset-password form.
+
+Validates token, password match and optional strength requirement, then updates the password hash directly (bypassing current-password check), invalidates all existing sessions, and emits the password_reset_completed hook.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1281,7 +1367,9 @@ Derives the base URL (scheme + host + optional port) from the request.
 
 *class* — `rafalmasiarek\DashboardKit\Controllers\SettingsController` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Controllers/SettingsController.php#L21)
 
-Handles the current user's account settings: password, email changes, and custom profile fields. Routes are registered internally by Dashboard and protected by AuthMiddleware.
+Handles the current user's account settings: password, email changes, and custom profile fields.
+
+Routes are registered internally by Dashboard and protected by AuthMiddleware.
 
 **Depends on:** `Twig`, `Auth`, [`Flash`](#flash), `PDO`, [`HookRegistry`](#hookregistry), [`AuditLog`](#auditlog)
 
@@ -1350,7 +1438,9 @@ Renders the settings page.
 public function changePassword(Request $request, Response $response): Response
 ```
 
-Processes a password change request. Validates current password before applying the new one.
+Processes a password change request.
+
+Validates current password before applying the new one.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1372,7 +1462,9 @@ Processes a password change request. Validates current password before applying 
 public function changeEmail(Request $request, Response $response): Response
 ```
 
-Processes an email address change request. Rejects the new address if it is already taken by another account.
+Processes an email address change request.
+
+Rejects the new address if it is already taken by another account.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1394,7 +1486,9 @@ Processes an email address change request. Rejects the new address if it is alre
 public function updateProfile(Request $request, Response $response): Response
 ```
 
-Processes a profile fields update (all user_fields at once). Validates required fields before saving. Empty optional values are stored as NULL.
+Processes a profile fields update (all user_fields at once).
+
+Validates required fields before saving. Empty optional values are stored as NULL.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1409,7 +1503,9 @@ Processes a profile fields update (all user_fields at once). Validates required 
 
 *class* — `rafalmasiarek\DashboardKit\Controllers\UserController` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Controllers/UserController.php#L21)
 
-Handles admin user management: listing, editing, role changes, suspend, unsuspend, and delete. Routes are registered internally by Dashboard and protected by admin RoleMiddleware.
+Handles admin user management: listing, editing, role changes, suspend, unsuspend, and delete.
+
+Routes are registered internally by Dashboard and protected by admin RoleMiddleware.
 
 **Depends on:** `Twig`, `Auth`, [`Flash`](#flash), `PDO`, [`HookRegistry`](#hookregistry), [`AuditLog`](#auditlog)
 
@@ -1464,7 +1560,9 @@ public function __construct(Twig $view, Auth $auth, Flash $flash, PDO $db, array
 public function list(Request $request, Response $response): Response
 ```
 
-Renders the user list with search, sortable columns and pagination. Query parameters: q    — search term (matches email) sort — column name; allowed: id, email, role, active, suspended_at dir  — asc or desc page — page number (1-based)
+Renders the user list with search, sortable columns and pagination.
+
+Query parameters: q    — search term (matches email) sort — column name; allowed: id, email, role, active, suspended_at dir  — asc or desc page — page number (1-based)
 
 | Param | Type | Description |
 |---|---|---|
@@ -1509,7 +1607,9 @@ Renders the edit form for a single user, looked up by UUID.
 public function update(Request $request, Response $response, array $args): Response
 ```
 
-Processes the edit form — updates email, role, active flag and all custom profile fields. User is looked up by UUID; all DB writes use the internal integer ID. Fires the user_updated hook with the target user and the admin who made the change.
+Processes the edit form — updates email, role, active flag and all custom profile fields.
+
+User is looked up by UUID; all DB writes use the internal integer ID. Fires the user_updated hook with the target user and the admin who made the change.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1532,7 +1632,9 @@ Processes the edit form — updates email, role, active flag and all custom prof
 public function delete(Request $request, Response $response, array $args): Response
 ```
 
-Permanently deletes a user account and invalidates all their sessions. An admin cannot delete their own account. User is looked up by UUID; deletion uses the internal integer ID. Fires the user_deleted hook with the target user and the admin.
+Permanently deletes a user account and invalidates all their sessions.
+
+An admin cannot delete their own account. User is looked up by UUID; deletion uses the internal integer ID. Fires the user_deleted hook with the target user and the admin.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1555,7 +1657,9 @@ Permanently deletes a user account and invalidates all their sessions. An admin 
 public function suspend(Request $request, Response $response, array $args): Response
 ```
 
-Suspends a user and immediately invalidates all their sessions. An admin cannot suspend themselves. User is looked up by UUID; DB writes use the internal integer ID.
+Suspends a user and immediately invalidates all their sessions.
+
+An admin cannot suspend themselves. User is looked up by UUID; DB writes use the internal integer ID.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1578,7 +1682,9 @@ Suspends a user and immediately invalidates all their sessions. An admin cannot 
 public function unsuspend(Request $request, Response $response, array $args): Response
 ```
 
-Removes the suspension from a user, allowing them to log in again. User is looked up by UUID; DB writes use the internal integer ID.
+Removes the suspension from a user, allowing them to log in again.
+
+User is looked up by UUID; DB writes use the internal integer ID.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1623,7 +1729,9 @@ Renders the create-user form.
 public function create(Request $request, Response $response): Response
 ```
 
-Processes the create-user form and creates a new active account. Admin-created accounts are immediately active regardless of the require_activation setting. A UUID is assigned and the user_created audit event is fired.
+Processes the create-user form and creates a new active account.
+
+Admin-created accounts are immediately active regardless of the require_activation setting. A UUID is assigned and the user_created audit event is fired.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1645,7 +1753,9 @@ Processes the create-user form and creates a new active account. Admin-created a
 private function fetchUserRowById(string $id): ?array
 ```
 
-Fetches a single user row by ID (UUID), including all custom profile columns. Returns null when no user with that ID exists.
+Fetches a single user row by ID (UUID), including all custom profile columns.
+
+Returns null when no user with that ID exists.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1666,7 +1776,9 @@ Fetches a single user row by ID (UUID), including all custom profile columns. Re
 private function fetchUser(int|string $id): ?\AuthKit\User
 ```
 
-Fetches a user row and wraps it in a User object. Returns null when the user does not exist.
+Fetches a user row and wraps it in a User object.
+
+Returns null when the user does not exist.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1687,7 +1799,9 @@ Fetches a user row and wraps it in a User object. Returns null when the user doe
 private static function paginationRange(int $current, int $total): array
 ```
 
-Computes the visible page numbers for the pagination bar. Always includes the first and last page. Shows a window of ±2 around the current page. Inserts '...' strings between non-adjacent groups.
+Computes the visible page numbers for the pagination bar.
+
+Always includes the first and last page. Shows a window of ±2 around the current page. Inserts '...' strings between non-adjacent groups.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1702,7 +1816,9 @@ Computes the visible page numbers for the pagination bar. Always includes the fi
 
 *class* — `rafalmasiarek\DashboardKit\Dashboard` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L86)
 
-Entry point factory for building a dashboard application. Usage: Dashboard::create(__DIR__ . '/../', ['app_name' => 'My App'])->run();
+Entry point factory for building a dashboard application.
+
+Usage: Dashboard::create(__DIR__ . '/../', ['app_name' => 'My App'])->run();
 
 **Depends on:** `App`, `Container`
 
@@ -1756,7 +1872,13 @@ private function __construct(App $app, Container $container, string $logsDir, ar
 public static function create(string $rootDir, array $config): self
 ```
 
-Builds and wires the full Slim application. Supported config keys: app_name      (string) Displayed in navbar and page title. Default: 'App'. modules_dir         (string) Absolute path to the user modules directory. admin_modules_dir   (string) Absolute path to the admin modules directory. Default: {rootDir}/admin_modules. Each subfolder must contain a module.php returning an array with at least 'slug'. Supported keys: slug, title, icon, description, order, navbar, render, handle, routes, settings. 'routes' are registered under /admin/{slug} and protected by admin role. Optional 'settings' key registers a user-level section under /settings/{slug}: title         (string) Section title in the settings navigation. order         (int)    Sort order in settings navigation. Default: 100. templates_dir (string) Absolute path to settings templates; namespace @{slug}-settings. routes        (array)  Same handler format as module 'routes'. Mounted under /settings/{slug} with AuthMiddleware + CsrfMiddleware only. templates_dir       (string) Absolute path to user templates that override built-ins. logs_dir            (string) Base directory for log files. Default: {rootDir}/storage/logs. logging             (array)  Per-channel overrides. Built-in channels: app, audit, error. Each entry: ['path' => 'storage/logs/app.log', 'level' => 'info', 'days' => 30]. Path may be absolute or relative to logs_dir. Extra channels are registered as logger.{name} in the container. Special key request_headers (global or per-channel) injects request headers into every log record for that channel: []        — no injection (default) '*'       — all request headers (prefixed req.*) string[]  — specific headers, e.g. ['X-Forwarded-For', 'User-Agent'] Global:     'logging' => ['request_headers' => [...], ...] Per-channel:'logging' => ['audit' => ['request_headers' => [...], ...]] env                 (string) 'dev' enables Whoops; anything else uses Twig error pages. registration         (bool)   When true, registers the /register route. Default: false. password_reset       (bool)   When true, registers /forgot-password and /reset-password routes. Default: false. require_activation   (bool)     When true, new registrations require email activation before login is allowed. Wires /activate/{token}, login check, and activation email (requires mailer to be configured). Default: false. before_login         (callable) Called before credentials are checked on POST /login. Signature: (ServerRequestInterface): ?string Return null to allow, or a string error message to block. Can also be overridden after create() via: $dashboard->getContainer()->set('auth.before_login', callable). before_register      (callable) Called before account creation on POST /register. Same signature as before_login. Database connection is read from environment variables: DB_HOST, DB_NAME, DB_USER, DB_PASS If rafalmasiarek/dashboard-kit-scheduler is installed, the scheduler addon is wired automatically — no additional configuration needed.
+Builds and wires the full Slim application.
+
+Supported config keys: app_name      (string) Displayed in navbar and page title. Default: 'App'. modules_dir         (string) Absolute path to the user modules directory. admin_modules_dir   (string) Absolute path to the admin modules directory. Default: {rootDir}/admin_modules. Each subfolder must contain a module.php returning an array with at least 'slug'. Supported keys: slug, title, icon, description, order, navbar, render, handle, routes, settings. 'routes' are registered under /admin/{slug} and protected by admin role. Optional 'settings' key registers a user-level section under /settings/{slug}: title         (string) Section title in the settings navigation. order         (int)    Sort order in settings navigation. Default: 100. templates_dir (string) Absolute path to settings templates; namespace @{slug}-settings. routes        (array)  Same handler format as module 'routes'. Mounted under /settings/{slug} with AuthMiddleware + CsrfMiddleware only. templates_dir       (string) Absolute path to user templates that override built-ins. logs_dir            (string) Base directory for log files. Default: {rootDir}/storage/logs. logging             (array)  Per-channel overrides. Built-in channels: app, audit, error. Each entry: ['path' => 'storage/logs/app.log', 'level' => 'info', 'days' => 30]. Path may be absolute or relative to logs_dir. Extra channels are registered as logger.{name} in the container. Special key request_headers (global or per-channel) injects request headers into every log record for that channel: []        — no injection (default) '*'       — all request headers (prefixed req.*) string[]  — specific headers, e.g. ['X-Forwarded-For', 'User-Agent'] Global:     'logging' => ['request_headers' => [...], ...] Per-channel:'logging' => ['audit' => ['request_headers' => [...], ...]] env                 (string) 'dev' enables Whoops; anything else uses Twig error pages. registration         (bool)   When true, registers the /register route. Default: false. password_reset       (bool)   When true, registers /forgot-password and /reset-password routes. Default: false. require_activation   (bool)     When true, new registrations require email activation before login is allowed. Wires /activate/{token}, login check, and activation email (requires mailer to be configured). Default: false. before_login         (callable) Called before credentials are checked on POST /login. Signature: (ServerRequestInterface): ?string Return null to allow, or a string error message to block. Can also be overridden after create() via: $dashboard->getContainer()->set('auth.before_login', callable). before_register      (callable) Called before account creation on POST /register. Same signature as before_login.
+
+Database connection is read from environment variables: DB_HOST, DB_NAME, DB_USER, DB_PASS
+
+If rafalmasiarek/dashboard-kit-scheduler is installed, the scheduler addon is wired automatically — no additional configuration needed.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1793,7 +1915,9 @@ Runs the application. Call this as the last statement in public/index.php.
 public function getApp(): App
 ```
 
-Returns the underlying Slim application for advanced customisation. Allows adding middleware or routes after Dashboard::create(): $dashboard->getApp()->add(new MyMiddleware());
+Returns the underlying Slim application for advanced customisation.
+
+Allows adding middleware or routes after Dashboard::create(): $dashboard->getApp()->add(new MyMiddleware());
 
 **Returns:** `App`
 
@@ -1810,7 +1934,9 @@ Returns the underlying Slim application for advanced customisation. Allows addin
 public function on(string $event, callable $listener): self
 ```
 
-Registers a hook listener for a dashboard event. Supported events and their listener signatures: register         (User $user) login            (User $user) logout           (User $user) password_changed (User $user) email_changed    (User $user, string $oldEmail) profile_updated  (User $user, array $updatedFields) user_suspended   (User $target, User $admin) user_unsuspended (User $target, User $admin) role_changed     (User $target, string $oldRole, string $newRole, User $admin) user_updated     (User $target, string[] $changedFields, User $admin) user_deleted     (User $target, User $admin)
+Registers a hook listener for a dashboard event.
+
+Supported events and their listener signatures: register         (User $user) login            (User $user) logout           (User $user) password_changed (User $user) email_changed    (User $user, string $oldEmail) profile_updated  (User $user, array $updatedFields) user_suspended   (User $target, User $admin) user_unsuspended (User $target, User $admin) role_changed     (User $target, string $oldRole, string $newRole, User $admin) user_updated     (User $target, string[] $changedFields, User $admin) user_deleted     (User $target, User $admin)
 
 | Param | Type | Description |
 |---|---|---|
@@ -1832,7 +1958,9 @@ Registers a hook listener for a dashboard event. Supported events and their list
 public function getContainer(): Container
 ```
 
-Returns the DI container for registering additional services. Returns the concrete PHP-DI Container (not ContainerInterface) so that callers can invoke set() to override or extend bindings before run().
+Returns the DI container for registering additional services.
+
+Returns the concrete PHP-DI Container (not ContainerInterface) so that callers can invoke set() to override or extend bindings before run().
 
 **Returns:** `Container`
 
@@ -1849,7 +1977,11 @@ Returns the DI container for registering additional services. Returns the concre
 private static function resolveLogChannels(array $raw, string $logsDir): array
 ```
 
-Resolves the logging channel configs, merging user overrides with built-in defaults. Default channels and their defaults: app   — {logs_dir}/app.log,   level: info,  days: 30 audit — {logs_dir}/audit.log, level: info,  days: 90 error — {logs_dir}/error.log, level: error, days: 30 A path without a leading slash is treated as relative to $logsDir. Extra channels defined by the user are appended after the built-in ones.
+Resolves the logging channel configs, merging user overrides with built-in defaults.
+
+Default channels and their defaults: app   — {logs_dir}/app.log,   level: info,  days: 30 audit — {logs_dir}/audit.log, level: info,  days: 90 error — {logs_dir}/error.log, level: error, days: 30
+
+A path without a leading slash is treated as relative to $logsDir. Extra channels defined by the user are appended after the built-in ones.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1893,7 +2025,11 @@ Returns an absolute path for a log file.
 private static function normalizeUserFields(array $raw): array
 ```
 
-Normalises the user_fields config array to a consistent shape. Each field entry is resolved to: label    (string) type     (string, default 'text') max      (int,    default 255) required (bool,   default false) options  (array<string,string>, only for type='select') A plain string value is treated as the label with all defaults applied.
+Normalises the user_fields config array to a consistent shape.
+
+Each field entry is resolved to: label    (string) type     (string, default 'text') max      (int,    default 255) required (bool,   default false) options  (array<string,string>, only for type='select')
+
+A plain string value is treated as the label with all defaults applied.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1937,7 +2073,13 @@ Builds and populates the DI container.
 private static function initModuleSchemas(ContainerInterface $container, array $config): void
 ```
 
-Syncs all module schemas against the live database via SchemaStateManager. Processes module schemas from both public and admin registries, plus any top-level 'schema' key defined in $config (tables that do not belong to any module — stored under the pseudo-slug '_bootstrap'). Runs before route registration so all tables are guaranteed to exist on the first request. Uses a hash-based state table (_schema_state) to skip tables whose schema has not changed — no INFORMATION_SCHEMA queries on the happy path. 'schema_defaults.timestamps'/'schema_defaults.soft_deletes' in $config set this app's own default for every table that doesn't declare its own 'timestamps'/'soft_deletes' key — both default to false, unchanged from today's behavior, unless this app's config opts in. Deliberately a separate top-level key from 'schema' (reserved for the top-level standalone-table definitions handled below) to avoid colliding with it.
+Syncs all module schemas against the live database via SchemaStateManager.
+
+Processes module schemas from both public and admin registries, plus any top-level 'schema' key defined in $config (tables that do not belong to any module — stored under the pseudo-slug '_bootstrap').
+
+Runs before route registration so all tables are guaranteed to exist on the first request. Uses a hash-based state table (_schema_state) to skip tables whose schema has not changed — no INFORMATION_SCHEMA queries on the happy path.
+
+'schema_defaults.timestamps'/'schema_defaults.soft_deletes' in $config set this app's own default for every table that doesn't declare its own 'timestamps'/'soft_deletes' key — both default to false, unchanged from today's behavior, unless this app's config opts in. Deliberately a separate top-level key from 'schema' (reserved for the top-level standalone-table definitions handled below) to avoid colliding with it.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1957,7 +2099,11 @@ Syncs all module schemas against the live database via SchemaStateManager. Proce
 private static function runSeeds(ContainerInterface $container, array $config): void
 ```
 
-Runs declarative seed definitions from the 'seed' config key. Seeds are idempotent — each row is skipped when a matching record already exists. Runs after schema sync so all target tables are guaranteed to exist. Uses the raw PDO connection to avoid boot-time interactions with CachingPdo.
+Runs declarative seed definitions from the 'seed' config key.
+
+Seeds are idempotent — each row is skipped when a matching record already exists. Runs after schema sync so all target tables are guaranteed to exist.
+
+Uses the raw PDO connection to avoid boot-time interactions with CachingPdo.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1977,7 +2123,9 @@ Runs declarative seed definitions from the 'seed' config key. Seeds are idempote
 private static function registerRoutes(App $app, ContainerInterface $container, array $config): void
 ```
 
-Registers all routes: auth, root redirect, module pages and API endpoints. Routes are placed under the dashboard prefix group (config: dashboard.prefix). The inner admin group uses a separate prefix (config: dashboard.admin_prefix). Public-facing routes (modules with auth_required: false) are also inside the dashboard prefix group, consistent with the overall URL structure.
+Registers all routes: auth, root redirect, module pages and API endpoints.
+
+Routes are placed under the dashboard prefix group (config: dashboard.prefix). The inner admin group uses a separate prefix (config: dashboard.admin_prefix). Public-facing routes (modules with auth_required: false) are also inside the dashboard prefix group, consistent with the overall URL structure.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1998,7 +2146,11 @@ Registers all routes: auth, root redirect, module pages and API endpoints. Route
 private static function registerErrorHandlers(App $app, ContainerInterface $container, bool $isDev): void
 ```
 
-Registers error handlers: Whoops for dev mode, Twig error templates for production. Template lookup hierarchy (Symfony-style): errors/404.twig → errors/4xx.twig → errors/error.twig All exceptions are logged to the error channel before rendering.
+Registers error handlers: Whoops for dev mode, Twig error templates for production.
+
+Template lookup hierarchy (Symfony-style): errors/404.twig → errors/4xx.twig → errors/error.twig
+
+All exceptions are logged to the error channel before rendering.
 
 | Param | Type | Description |
 |---|---|---|
@@ -2019,7 +2171,17 @@ Registers error handlers: Whoops for dev mode, Twig error templates for producti
 private static function addRoutesMap(mixed $target, array $module, ContainerInterface $container): void
 ```
 
-Registers multiple named routes for a single module. Use the routes key for modules that need full CRUD (list, new, edit, delete) instead of a single render/handle pair. Route definition format: 'METHOD /path' => callable Handler signature: (ServerRequestInterface, ResponseInterface, array $args, Twig, PDO, ContainerInterface): ResponseInterface The $module array must have 'slug' (used as the route prefix) and 'routes'. Callers decide the target group: admin modules call this on the admin group, module settings call this on the /settings group — the method is group-agnostic. Auth and CSRF are applied at the group level, not per-route.
+Registers multiple named routes for a single module.
+
+Use the routes key for modules that need full CRUD (list, new, edit, delete) instead of a single render/handle pair.
+
+Route definition format: 'METHOD /path' => callable
+
+Handler signature: (ServerRequestInterface, ResponseInterface, array $args, Twig, PDO, ContainerInterface): ResponseInterface
+
+The $module array must have 'slug' (used as the route prefix) and 'routes'. Callers decide the target group: admin modules call this on the admin group, module settings call this on the /settings group — the method is group-agnostic.
+
+Auth and CSRF are applied at the group level, not per-route.
 
 | Param | Type | Description |
 |---|---|---|
@@ -2040,7 +2202,9 @@ Registers multiple named routes for a single module. Use the routes key for modu
 private static function addModuleRoute(mixed $target, array $module, ContainerInterface $container): void
 ```
 
-Registers GET and POST routes for a single module. Module callback signatures (5th arg is PSR-11, optional): render: (ServerRequestInterface, ResponseInterface, Twig, PDO, ContainerInterface): ResponseInterface handle: (ServerRequestInterface, ResponseInterface, Twig, PDO, ContainerInterface): ResponseInterface
+Registers GET and POST routes for a single module.
+
+Module callback signatures (5th arg is PSR-11, optional): render: (ServerRequestInterface, ResponseInterface, Twig, PDO, ContainerInterface): ResponseInterface handle: (ServerRequestInterface, ResponseInterface, Twig, PDO, ContainerInterface): ResponseInterface
 
 | Param | Type | Description |
 |---|---|---|
@@ -2054,7 +2218,13 @@ Registers GET and POST routes for a single module. Module callback signatures (5
 
 *final class* — `rafalmasiarek\DashboardKit\Extension\ActiveUserExtension` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Extension/ActiveUserExtension.php#L24)
 
-Blocks login when the user's account has not yet been activated via email. Register only when require_activation is enabled: $auth->addLoginExtension(new ActiveUserExtension()); Implements SchemaProviderInterface so that Auth::createSchema() automatically creates the user_activations table required by the activation token flow.
+Blocks login when the user's account has not yet been activated via email.
+
+Register only when require_activation is enabled:
+
+$auth->addLoginExtension(new ActiveUserExtension());
+
+Implements SchemaProviderInterface so that Auth::createSchema() automatically creates the user_activations table required by the activation token flow.
 
 implements `LoginExtensionInterface`, `SchemaProviderInterface`
 
@@ -2109,7 +2279,13 @@ Declares the user_activations table required by the activation token flow.
 
 *final class* — `rafalmasiarek\DashboardKit\Extension\FormSlotRegistry` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Extension/FormSlotRegistry.php#L25)
 
-Registry for plugin-provided HTML snippets injected into auth forms. Plugins call register() during their addon registration. Each slot is identified by a form name ('login', 'register') and a slot name ('form_fields', 'scripts'). Slots are rendered via the form_slot() Twig function. Content can be a plain HTML string or a callable that returns a string. Callables are evaluated at render time, giving access to PHP runtime state such as $_SESSION, which is useful for conditional injection (e.g. show reCAPTCHA only after a threshold of failed login attempts). Built-in slot names used by dashboard-kit templates: form_fields — injected inside the <form> element, before the submit button. scripts     — injected in the page's scripts block, outside the <form>.
+Registry for plugin-provided HTML snippets injected into auth forms.
+
+Plugins call register() during their addon registration. Each slot is identified by a form name ('login', 'register') and a slot name ('form_fields', 'scripts'). Slots are rendered via the form_slot() Twig function.
+
+Content can be a plain HTML string or a callable that returns a string. Callables are evaluated at render time, giving access to PHP runtime state such as $_SESSION, which is useful for conditional injection (e.g. show reCAPTCHA only after a threshold of failed login attempts).
+
+Built-in slot names used by dashboard-kit templates: form_fields — injected inside the <form> element, before the submit button. scripts     — injected in the page's scripts block, outside the <form>.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
@@ -2153,7 +2329,9 @@ Register an HTML snippet or a callable for a specific form slot.
 public function render(string $form, string $slot): string
 ```
 
-Render all registered snippets for the given form and slot. Entries are sorted by order before concatenation. Callable entries are invoked at render time so they can inspect session or request state.
+Render all registered snippets for the given form and slot.
+
+Entries are sorted by order before concatenation. Callable entries are invoked at render time so they can inspect session or request state.
 
 | Param | Type | Description |
 |---|---|---|
@@ -2168,7 +2346,11 @@ Render all registered snippets for the given form and slot. Entries are sorted b
 
 *final class* — `rafalmasiarek\DashboardKit\Extension\SettingsSectionRegistry` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Extension/SettingsSectionRegistry.php#L21)
 
-Registry for plugin-provided settings sections. Plugins call register() during their addon registration. The settings template iterates all() to render a navigation list at the bottom of the built-in settings page, linking each section to its own URL. Section definition keys: title  (string) Display name shown in the settings navigation. path   (string) Absolute URL path, e.g. '/settings/api-tokens'. order  (int)    Sort order. Lower numbers appear first. Default: 100.
+Registry for plugin-provided settings sections.
+
+Plugins call register() during their addon registration. The settings template iterates all() to render a navigation list at the bottom of the built-in settings page, linking each section to its own URL.
+
+Section definition keys: title  (string) Display name shown in the settings navigation. path   (string) Absolute URL path, e.g. '/settings/api-tokens'. order  (int)    Sort order. Lower numbers appear first. Default: 100.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
@@ -2220,7 +2402,13 @@ Return all registered sections sorted by order.
 
 *final class* — `rafalmasiarek\DashboardKit\Extension\SuspendedUserExtension` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Extension/SuspendedUserExtension.php#L24)
 
-Blocks login when the user's account has been suspended by an admin. Register unconditionally via Auth::addLoginExtension(): $auth->addLoginExtension(new SuspendedUserExtension()); Implements SchemaProviderInterface so that Auth::createSchema() automatically adds the suspended_at column to the users table.
+Blocks login when the user's account has been suspended by an admin.
+
+Register unconditionally via Auth::addLoginExtension():
+
+$auth->addLoginExtension(new SuspendedUserExtension());
+
+Implements SchemaProviderInterface so that Auth::createSchema() automatically adds the suspended_at column to the users table.
 
 implements `LoginExtensionInterface`, `SchemaProviderInterface`
 
@@ -2275,7 +2463,11 @@ Declares the suspended_at column required by this extension.
 
 *final class* — `rafalmasiarek\DashboardKit\Extension\UserActionRegistry` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Extension/UserActionRegistry.php#L21)
 
-Registry for plugin-provided user action buttons in the admin users list. Plugins call register() during their addon registration. The admin users list template iterates all() and renders an additional button per user row, constructing the URL from path_pattern by replacing {id} with the user ID. Action definition keys: label        (string) Button label, e.g. 'API Scopes'. path_pattern (string) URL pattern with {id} placeholder, e.g. '/admin/api/users/{id}/scopes'. order        (int)    Sort order for button positioning. Default: 100.
+Registry for plugin-provided user action buttons in the admin users list.
+
+Plugins call register() during their addon registration. The admin users list template iterates all() and renders an additional button per user row, constructing the URL from path_pattern by replacing {id} with the user ID.
+
+Action definition keys: label        (string) Button label, e.g. 'API Scopes'. path_pattern (string) URL pattern with {id} placeholder, e.g. '/admin/api/users/{id}/scopes'. order        (int)    Sort order for button positioning. Default: 100.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
@@ -2350,7 +2542,9 @@ Resolve a URL for a specific user ID by replacing the {id} placeholder.
 
 *class* — `rafalmasiarek\DashboardKit\Flash` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Flash.php#L13)
 
-Session-based flash message store. Messages are written to the session and consumed exactly once on the next request. Reading via get() clears the store.
+Session-based flash message store.
+
+Messages are written to the session and consumed exactly once on the next request. Reading via get() clears the store.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
@@ -2402,7 +2596,9 @@ Reads and clears all flash messages for the current request.
 
 *final class* — `rafalmasiarek\DashboardKit\Hook\FlashAuthHook` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Hook/FlashAuthHook.php#L20)
 
-Bridges AuthKit's low-level lifecycle hooks to dashboard-kit's flash messages. Only overrides hooks with no HookRegistry equivalent. onLogoutExpired fires from deep inside Auth::getUser() when a session token existed but is no longer valid (expired or revoked) — a case no controller action ever sees, so HookRegistry (which controllers emit into) can never cover it.
+Bridges AuthKit's low-level lifecycle hooks to dashboard-kit's flash messages.
+
+Only overrides hooks with no HookRegistry equivalent. onLogoutExpired fires from deep inside Auth::getUser() when a session token existed but is no longer valid (expired or revoked) — a case no controller action ever sees, so HookRegistry (which controllers emit into) can never cover it.
 
 extends `AbstractHook`
 
@@ -2449,7 +2645,13 @@ public function onLogoutExpired(): void
 
 *class* — `rafalmasiarek\DashboardKit\Hook\HookRegistry` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Hook/HookRegistry.php#L42)
 
-Lightweight event hook registry. Each event holds exactly one on()-registered listener — calling on() replaces any previous registration for that event. This is intentional: it allows application code to override the default flash-message hooks registered by the dashboard without ending up with two flashes firing simultaneously. addListener() is a separate, additive mechanism for events meant to host multiple independent plugins (e.g. mail_sending): every registered listener runs, in registration order, and a listener that throws is caught and logged — it never blocks the other listeners or whatever called emit(). Supported events and their argument signatures: register                  (User $user) register_failed           (string $email, string $message) login                     (User $user) login_failed              (string $email) logout                    (User $user) password_reset_requested  (string $email) password_reset_completed  (User $user) password_changed          (User $user) email_changed             (User $user, string $oldEmail) profile_updated           (User $user, array $updatedFields) user_created              (User $target, User $admin) user_suspended            (User $target, User $admin) user_unsuspended          (User $target, User $admin) user_updated              (User $target, string[] $changedFields, User $admin) user_deleted              (User $target, User $admin) mail_sending               (MailMessage $message) — addListener() only, before delivery mail_sent                 (MailMessage $message) mail_failed               (MailMessage $message, \Throwable $e)
+Lightweight event hook registry.
+
+Each event holds exactly one on()-registered listener — calling on() replaces any previous registration for that event. This is intentional: it allows application code to override the default flash-message hooks registered by the dashboard without ending up with two flashes firing simultaneously.
+
+addListener() is a separate, additive mechanism for events meant to host multiple independent plugins (e.g. mail_sending): every registered listener runs, in registration order, and a listener that throws is caught and logged — it never blocks the other listeners or whatever called emit().
+
+Supported events and their argument signatures: register                  (User $user) register_failed           (string $email, string $message) login                     (User $user) login_failed              (string $email) logout                    (User $user) password_reset_requested  (string $email) password_reset_completed  (User $user) password_changed          (User $user) email_changed             (User $user, string $oldEmail) profile_updated           (User $user, array $updatedFields) user_created              (User $target, User $admin) user_suspended            (User $target, User $admin) user_unsuspended          (User $target, User $admin) user_updated              (User $target, string[] $changedFields, User $admin) user_deleted              (User $target, User $admin) mail_sending               (MailMessage $message) — addListener() only, before delivery mail_sent                 (MailMessage $message) mail_failed               (MailMessage $message, \Throwable $e)
 
 **Depends on:** `LoggerInterface`
 
@@ -2515,7 +2717,9 @@ Registers a listener for the given event, replacing any previous one.
 public function addListener(string $event, callable $listener): self
 ```
 
-Registers an additional, isolated listener for the given event. Unlike on(), multiple callers can each addListener() for the same event without overwriting one another. A listener that throws is caught and logged by emit() — it never blocks the other listeners for this event, nor whatever called emit() in the first place. Intended for plugin-style integrations (e.g. mail_sending) where an addon must never be able to break the core flow it's observing.
+Registers an additional, isolated listener for the given event.
+
+Unlike on(), multiple callers can each addListener() for the same event without overwriting one another. A listener that throws is caught and logged by emit() — it never blocks the other listeners for this event, nor whatever called emit() in the first place. Intended for plugin-style integrations (e.g. mail_sending) where an addon must never be able to break the core flow it's observing.
 
 | Param | Type | Description |
 |---|---|---|
@@ -2537,7 +2741,9 @@ Registers an additional, isolated listener for the given event. Unlike on(), mul
 public function emit(string $event, mixed $args): void
 ```
 
-Calls the listener registered for the given event via on(), if any, then every listener registered via addListener(), in registration order. Exceptions thrown by the on() listener propagate to the caller, as before. Exceptions thrown by an addListener() listener are caught and logged — they never propagate.
+Calls the listener registered for the given event via on(), if any, then every listener registered via addListener(), in registration order.
+
+Exceptions thrown by the on() listener propagate to the caller, as before. Exceptions thrown by an addListener() listener are caught and logged — they never propagate.
 
 | Param | Type | Description |
 |---|---|---|
@@ -2550,7 +2756,11 @@ Calls the listener registered for the given event via on(), if any, then every l
 
 *final class* — `rafalmasiarek\DashboardKit\Http\HttpMessagePicker` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/HttpMessagePicker.php#L19)
 
-Converts a symbolic domain error code into an HTTP status + human-readable message pair. Works with any resolver object that exposes: describe(string $code): array{message: string, http?: int} Fallback rules: HTTP:    resolver['http'] → 200 (if $ok and code starts with "OK_") → 400 Message: $fallbackMessage → resolver['message'] → $code itself
+Converts a symbolic domain error code into an HTTP status + human-readable message pair.
+
+Works with any resolver object that exposes: describe(string $code): array{message: string, http?: int}
+
+Fallback rules: HTTP:    resolver['http'] → 200 (if $ok and code starts with "OK_") → 400 Message: $fallbackMessage → resolver['message'] → $code itself
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -2656,7 +2866,15 @@ Duck-typed describe() call with a safe fallback.
 
 *final class* — `rafalmasiarek\DashboardKit\Http\RequestTimingMiddleware` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/RequestTimingMiddleware.php#L36)
 
-PSR-15 middleware that writes one access log entry per request. Uses $_SERVER['REQUEST_TIME_FLOAT'] as the start timestamp — set by nginx/Apache when the connection is accepted, before PHP starts executing. The measured duration therefore includes PHP startup, autoloading, container setup, and the full stack. Logged fields: method, path, status, duration_ms — always present query.*                           — GET parameters (sanitized) body.*                            — POST/form parameters (sanitized) referer                           — HTTP Referer header when present Sensitive fields (password, token, …) are masked as "***". Identity fields (email, login, …) are AES-256-CBC encrypted with APP_KEY. Log output example: [level=info] [channel=app] access method=POST path=/login status=302 duration_ms=45.2 body.email=enc:abc123 body.password=*** referer=https://example.com req.ip=1.2.3.4 req.id=…
+PSR-15 middleware that writes one access log entry per request.
+
+Uses $_SERVER['REQUEST_TIME_FLOAT'] as the start timestamp — set by nginx/Apache when the connection is accepted, before PHP starts executing. The measured duration therefore includes PHP startup, autoloading, container setup, and the full stack.
+
+Logged fields: method, path, status, duration_ms — always present query.*                           — GET parameters (sanitized) body.*                            — POST/form parameters (sanitized) referer                           — HTTP Referer header when present
+
+Sensitive fields (password, token, …) are masked as "***". Identity fields (email, login, …) are AES-256-CBC encrypted with APP_KEY.
+
+Log output example: [level=info] [channel=app] access method=POST path=/login status=302 duration_ms=45.2 body.email=enc:abc123 body.password=*** referer=https://example.com req.ip=1.2.3.4 req.id=…
 
 implements `MiddlewareInterface`
 
@@ -2711,7 +2929,11 @@ Handles the request and logs one access entry after the response is produced.
 
 *final class* — `rafalmasiarek\DashboardKit\Http\SafeErrorHandler` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L30)
 
-Slim 4 default error handler with content negotiation and secret redaction. - Returns a JSON envelope for API/CLI/AJAX requests (Accept: application/json, Content-Type: application/json, X-Requested-With: XMLHttpRequest, ?format=json, or CLI SAPI). - Delegates HTML rendering to an optional callable for browser requests. - Falls back to plain text when no HTML renderer is provided or it returns null. - Redacts common secret patterns (tokens, passwords, API keys) from messages and traces. - Shortens absolute file paths when displayErrorDetails is false (production). JSON envelope shape (always present, mirrors JsonHandler for consistency): { "status": "error", "code": <int>, "message": <string>, "data": {}, "errors": [] }
+Slim 4 default error handler with content negotiation and secret redaction.
+
+- Returns a JSON envelope for API/CLI/AJAX requests (Accept: application/json, Content-Type: application/json, X-Requested-With: XMLHttpRequest, ?format=json, or CLI SAPI). - Delegates HTML rendering to an optional callable for browser requests. - Falls back to plain text when no HTML renderer is provided or it returns null. - Redacts common secret patterns (tokens, passwords, API keys) from messages and traces. - Shortens absolute file paths when displayErrorDetails is false (production).
+
+JSON envelope shape (always present, mirrors JsonHandler for consistency): { "status": "error", "code": <int>, "message": <string>, "data": {}, "errors": [] }
 
 **Depends on:** `ResponseFactoryInterface`, `LoggerInterface`
 
@@ -2874,7 +3096,9 @@ Build a redacted stack trace; optionally shorten absolute paths.
 private function safeMessage(string $msg, bool $shortenPaths): string
 ```
 
-Redact known secret patterns from a string. Covers: ENV-style KEY=VALUE pairs, common query/body param names (token, password, api_key, secret), and Basic-Auth credentials in URIs. Optionally shortens absolute filesystem paths.
+Redact known secret patterns from a string.
+
+Covers: ENV-style KEY=VALUE pairs, common query/body param names (token, password, api_key, secret), and Basic-Auth credentials in URIs. Optionally shortens absolute filesystem paths.
 
 | Param | Type | Description |
 |---|---|---|
@@ -2910,7 +3134,11 @@ Collapse absolute filesystem paths to ".../filename.ext".
 
 *class* — `rafalmasiarek\DashboardKit\Log\AuditLog` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Log/AuditLog.php#L21)
 
-Writes structured audit entries for dashboard user and admin actions. Each method logs at INFO level with a consistent context shape: user_id, email — always present admin_id, admin_email — present for admin-initiated actions extra payload (old_email, fields, old_role, new_role) — action-specific The client IP is injected automatically into every log record by RequestHeadersProcessor (req.ip) and does not need to be passed explicitly.
+Writes structured audit entries for dashboard user and admin actions.
+
+Each method logs at INFO level with a consistent context shape: user_id, email — always present admin_id, admin_email — present for admin-initiated actions extra payload (old_email, fields, old_role, new_role) — action-specific
+
+The client IP is injected automatically into every log record by RequestHeadersProcessor (req.ip) and does not need to be passed explicitly.
 
 **Depends on:** `LoggerInterface`
 
@@ -3229,7 +3457,9 @@ Logs an account activation attempt with its outcome.
 public function mailAttempt(bool $success, string $to, string $subject, ?string $error, ?string $id): void
 ```
 
-Logs a mail delivery attempt with its outcome. Logs at INFO on success, ERROR on failure — same event name in both cases, so a single grep shows the full picture: sent + failed side by side.
+Logs a mail delivery attempt with its outcome.
+
+Logs at INFO on success, ERROR on failure — same event name in both cases, so a single grep shows the full picture: sent + failed side by side.
 
 | Param | Type | Description |
 |---|---|---|
@@ -3426,7 +3656,11 @@ Builds the context array for admin-initiated actions targeting another user.
 
 *class* — `rafalmasiarek\DashboardKit\Log\KvLineFormatter` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Log/KvLineFormatter.php#L19)
 
-Formats a Monolog record as a key-value line compatible with log_ship.sh's `kv` parser. Output format: [YYYY-MM-DD HH:MM:SS] [level=info] [channel=audit] event_name key=val key2=val2 Configure log_ship.conf PARSERS entry: "kv | level=level | msg=message"
+Formats a Monolog record as a key-value line compatible with log_ship.sh's `kv` parser.
+
+Output format: [YYYY-MM-DD HH:MM:SS] [level=info] [channel=audit] event_name key=val key2=val2
+
+Configure log_ship.conf PARSERS entry: "kv | level=level | msg=message"
 
 implements `FormatterInterface`
 
@@ -3489,7 +3723,9 @@ Formats a batch of log records.
 private function escapeValue(mixed $value): string
 ```
 
-Escapes a value for safe kv output. Strings with spaces or quotes are double-quoted. Arrays and objects are JSON-encoded.
+Escapes a value for safe kv output.
+
+Strings with spaces or quotes are double-quoted. Arrays and objects are JSON-encoded.
 
 | Param | Type | Description |
 |---|---|---|
@@ -3503,7 +3739,9 @@ Escapes a value for safe kv output. Strings with spaces or quotes are double-quo
 
 *class* — `rafalmasiarek\DashboardKit\Log\LoggerFactory` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Log/LoggerFactory.php#L19)
 
-Builds Monolog channel loggers with KvLineFormatter. Log format is compatible with log_ship.sh's `kv` parser. Recommended PARSERS entry in log_ship.conf: "kv | level=level | msg=message"
+Builds Monolog channel loggers with KvLineFormatter.
+
+Log format is compatible with log_ship.sh's `kv` parser. Recommended PARSERS entry in log_ship.conf: "kv | level=level | msg=message"
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -3521,7 +3759,9 @@ Builds Monolog channel loggers with KvLineFormatter. Log format is compatible wi
 public static function create(string $channel, string $path, string $minLevel, int $maxFiles, ?string $cascadeErrorPath, ?\DateTimeZone $timezone): Logger
 ```
 
-Creates a channel logger from a resolved channel config. When $cascadeErrorPath is provided a second ERROR+ handler is added to that file, allowing a channel to write high-severity events to a secondary log file as well.
+Creates a channel logger from a resolved channel config.
+
+When $cascadeErrorPath is provided a second ERROR+ handler is added to that file, allowing a channel to write high-severity events to a secondary log file as well.
 
 | Param | Type | Description |
 |---|---|---|
@@ -3561,7 +3801,13 @@ Maps a PSR-3 level string to a Monolog Level enum.
 
 *class* — `rafalmasiarek\DashboardKit\Log\RequestHeadersProcessor` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Log/RequestHeadersProcessor.php#L24)
 
-Monolog processor that injects selected request headers into every log record. Configured once at container build time via $headers; populated per-request by calling boot() from RequestHeadersMiddleware. Configuration options for $headers: []        — no header injection (noop) '*'       — dump all request headers (prefixed req.*) string[]  — dump specific headers, e.g. ['User-Agent', 'X-Forwarded-For'] Log output example: req.user_agent="Mozilla/…"  req.x_forwarded_for="1.2.3.4"
+Monolog processor that injects selected request headers into every log record.
+
+Configured once at container build time via $headers; populated per-request by calling boot() from RequestHeadersMiddleware.
+
+Configuration options for $headers: []        — no header injection (noop) '*'       — dump all request headers (prefixed req.*) string[]  — dump specific headers, e.g. ['User-Agent', 'X-Forwarded-For']
+
+Log output example: req.user_agent="Mozilla/…"  req.x_forwarded_for="1.2.3.4"
 
 **Depends on:** `\Closure`
 
@@ -3605,7 +3851,9 @@ public function __construct(array|string $headers, ?\Closure $ipResolver)
 public function boot(ServerRequestInterface $request): void
 ```
 
-Populates the per-request context from the incoming request. Called once per request by RequestHeadersMiddleware.
+Populates the per-request context from the incoming request.
+
+Called once per request by RequestHeadersMiddleware.
 
 | Param | Type | Description |
 |---|---|---|
@@ -3624,7 +3872,9 @@ Populates the per-request context from the incoming request. Called once per req
 public function __invoke(LogRecord $record): LogRecord
 ```
 
-Invoked by Monolog for every log record. Merges stored context into the record. Log-call context takes priority — the processor only fills in keys that are not already present.
+Invoked by Monolog for every log record.
+
+Merges stored context into the record. Log-call context takes priority — the processor only fills in keys that are not already present.
 
 | Param | Type | Description |
 |---|---|---|
@@ -3659,7 +3909,13 @@ Normalises a header name to a log context key: "X-Forwarded-For" → "req.x_forw
 
 *final class* — `rafalmasiarek\DashboardKit\Log\RequestLogSanitizer` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Log/RequestLogSanitizer.php#L23)
 
-Sanitizes request parameters before writing them to access logs. Rules applied to every field key (case-insensitive prefix/substring match): - Sensitive fields (password, secret, token, …) → replaced with "***" - Identity fields (email, login, username) → AES-256-CBC encrypted with APP_KEY - All other fields → logged as-is Encryption format: "enc:<base64(iv + ciphertext)>" Decrypt with: openssl_decrypt(base64_decode(substr($v, 4)), 'aes-256-cbc', $key, iv...) Security model: safe when log storage and APP_KEY are separated. Passwords are never stored — not even encrypted.
+Sanitizes request parameters before writing them to access logs.
+
+Rules applied to every field key (case-insensitive prefix/substring match): - Sensitive fields (password, secret, token, …) → replaced with "***" - Identity fields (email, login, username) → AES-256-CBC encrypted with APP_KEY - All other fields → logged as-is
+
+Encryption format: "enc:<base64(iv + ciphertext)>" Decrypt with: openssl_decrypt(base64_decode(substr($v, 4)), 'aes-256-cbc', $key, iv...)
+
+Security model: safe when log storage and APP_KEY are separated. Passwords are never stored — not even encrypted.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
@@ -3701,7 +3957,9 @@ public function __construct(string $appKey)
 public function sanitize(array $params): array
 ```
 
-Sanitizes a flat key-value array of request parameters. Nested arrays (e.g. from multipart forms) are JSON-encoded before sanitizing.
+Sanitizes a flat key-value array of request parameters.
+
+Nested arrays (e.g. from multipart forms) are JSON-encoded before sanitizing.
 
 | Param | Type | Description |
 |---|---|---|
@@ -3722,7 +3980,9 @@ Sanitizes a flat key-value array of request parameters. Nested arrays (e.g. from
 public function encrypt(string $value): string
 ```
 
-Encrypts a plaintext value with AES-256-CBC. Returns "enc:<base64(iv + ciphertext)>" or the original value on failure.
+Encrypts a plaintext value with AES-256-CBC.
+
+Returns "enc:<base64(iv + ciphertext)>" or the original value on failure.
 
 | Param | Type | Description |
 |---|---|---|
@@ -3780,7 +4040,11 @@ Checks whether any pattern appears as a substring of the subject.
 
 *final class* — `rafalmasiarek\DashboardKit\Log\SecretRedactionProcessor` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Log/SecretRedactionProcessor.php#L28)
 
-Monolog processor that redacts registered secret values (see SecretRegistry) from a record's message and context. SecretRegistry::redactValues() is otherwise only applied on the crash-path (the fatal-error shutdown handler and Slim's error handler) — any ad-hoc $logger->error('...', ['error' => $e->getMessage()]) call in application code bypasses it entirely. Pushing this processor onto a channel closes that gap for every log call on that channel, with no change required at the call site. Recurses into arrays. A Throwable found in context can't be mutated (its message is immutable), so it is replaced by a small class/message/file/line array with the message redacted, rather than being left to serialize its raw message during formatting.
+Monolog processor that redacts registered secret values (see SecretRegistry) from a record's message and context.
+
+SecretRegistry::redactValues() is otherwise only applied on the crash-path (the fatal-error shutdown handler and Slim's error handler) — any ad-hoc $logger->error('...', ['error' => $e->getMessage()]) call in application code bypasses it entirely. Pushing this processor onto a channel closes that gap for every log call on that channel, with no change required at the call site.
+
+Recurses into arrays. A Throwable found in context can't be mutated (its message is immutable), so it is replaced by a small class/message/file/line array with the message redacted, rather than being left to serialize its raw message during formatting.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -3829,7 +4093,9 @@ private function redact(array $value): array
 
 *class* — `rafalmasiarek\DashboardKit\Log\StderrLogger` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Log/StderrLogger.php#L17)
 
-Minimal PSR-3 logger that writes to stderr. Suitable for Docker and CLI environments where stderr is captured by the container runtime.
+Minimal PSR-3 logger that writes to stderr.
+
+Suitable for Docker and CLI environments where stderr is captured by the container runtime.
 
 extends `AbstractLogger`
 
@@ -3903,7 +4169,9 @@ Replaces {placeholder} tokens in a message with context values.
 
 *interface* — `rafalmasiarek\DashboardKit\Mail\Driver\MailDriverInterface` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Mail/Driver/MailDriverInterface.php#L15)
 
-Contract for outgoing mail transport drivers. Implement this interface to add a new driver (Mailgun, SES, Postmark, …). Register it by returning the new class from the 'driver' match in Dashboard::buildContainer().
+Contract for outgoing mail transport drivers.
+
+Implement this interface to add a new driver (Mailgun, SES, Postmark, …). Register it by returning the new class from the 'driver' match in Dashboard::buildContainer().
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -3936,7 +4204,9 @@ Delivers a single email message.
 
 *class* — `rafalmasiarek\DashboardKit\Mail\Driver\NullDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Mail/Driver/NullDriver.php#L14)
 
-Development driver that suppresses all outgoing mail silently. Use driver: 'null' in the mailer config to prevent real emails during local development or testing. Delivery outcomes are recorded by the Mailer via AuditLog — no additional logging is done here.
+Development driver that suppresses all outgoing mail silently.
+
+Use driver: 'null' in the mailer config to prevent real emails during local development or testing. Delivery outcomes are recorded by the Mailer via AuditLog — no additional logging is done here.
 
 implements [`MailDriverInterface`](#maildriverinterface)
 
@@ -4019,7 +4289,9 @@ public function __construct(string $fromEmail, string $fromName, string $toEmail
 
 *class* — `rafalmasiarek\DashboardKit\Mail\Driver\SmtpDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Mail/Driver/SmtpDriver.php#L37)
 
-Delivers mail via SMTP using rafalmasiarek/mailer's from-scratch SmtpClient. Config keys (passed as $config array): host       — SMTP server hostname port       — SMTP port (default: 587) username   — SMTP username (leave empty to disable auth) password   — SMTP password encryption — 'tls' (STARTTLS), 'ssl' (implicit TLS), or '' (none) dkim       — optional ['private_key' => PEM string, 'domain' => ..., 'selector' => ..., 'headers' => list<string> (default: From, To, Subject, Date, Message-ID)] Signing is skipped entirely when 'private_key' is empty/absent. tls        — optional ['verify_peer' => bool (default true), 'ca_file' => string, 'client_cert_file' => string, 'client_key_file' => string, 'client_key_passphrase' => string] dsn        — optional ['enabled' => bool (default false), 'ret' => 'HDRS'|'FULL', 'notify' => list<'SUCCESS'|'FAILURE'|'DELAY'|'NEVER'>]. Applied to every message when enabled; silently ignored by servers that don't advertise DSN.
+Delivers mail via SMTP using rafalmasiarek/mailer's from-scratch SmtpClient.
+
+Config keys (passed as $config array): host       — SMTP server hostname port       — SMTP port (default: 587) username   — SMTP username (leave empty to disable auth) password   — SMTP password encryption — 'tls' (STARTTLS), 'ssl' (implicit TLS), or '' (none) dkim       — optional ['private_key' => PEM string, 'domain' => ..., 'selector' => ..., 'headers' => list<string> (default: From, To, Subject, Date, Message-ID)] Signing is skipped entirely when 'private_key' is empty/absent. tls        — optional ['verify_peer' => bool (default true), 'ca_file' => string, 'client_cert_file' => string, 'client_key_file' => string, 'client_key_passphrase' => string] dsn        — optional ['enabled' => bool (default false), 'ret' => 'HDRS'|'FULL', 'notify' => list<'SUCCESS'|'FAILURE'|'DELAY'|'NEVER'>]. Applied to every message when enabled; silently ignored by servers that don't advertise DSN.
 
 implements [`MailDriverInterface`](#maildriverinterface)
 
@@ -4133,7 +4405,11 @@ extends `\RuntimeException`
 
 *class* — `rafalmasiarek\DashboardKit\Mail\MailMessage` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Mail/MailMessage.php#L19)
 
-Fluent builder for a single outgoing email message. Usage: MailMessage::to('user@example.com', 'Jane') ->subject('Activate your account') ->template('emails/activation.twig', ['link' => $url]); Either template() or html() must be set before passing to Mailer::send().
+Fluent builder for a single outgoing email message.
+
+Usage: MailMessage::to('user@example.com', 'Jane') ->subject('Activate your account') ->template('emails/activation.twig', ['link' => $url]);
+
+Either template() or html() must be set before passing to Mailer::send().
 
 **Depends on:** `RawMimeBody`, `\Closure`
 
@@ -4275,7 +4551,9 @@ Sets the email subject line.
 public function template(string $path, array $variables): self
 ```
 
-Sets the Twig template to render as the message body. The template path is resolved via the configured Twig loaders — application templates take precedence over built-in ones.
+Sets the Twig template to render as the message body.
+
+The template path is resolved via the configured Twig loaders — application templates take precedence over built-in ones.
 
 | Param | Type | Description |
 |---|---|---|
@@ -4319,7 +4597,9 @@ Merges one additional template variable in, without disturbing any others alread
 public function appendBodyHtml(string $html, int $priority): self
 ```
 
-Queues a raw HTML fragment to render after the main content, via the 'extra_body_html' loop in layout.twig — the generic extension point for a Mailer decorator to append something to every email (e.g. an open-tracking pixel) without layout.twig knowing what it is. Fragments render in ascending $priority order (ties keep insertion order) — a tracking pixel should use a high priority (e.g. 999) to guarantee it renders after anything else appended.
+Queues a raw HTML fragment to render after the main content, via the 'extra_body_html' loop in layout.twig — the generic extension point for a Mailer decorator to append something to every email (e.g. an open-tracking pixel) without layout.twig knowing what it is.
+
+Fragments render in ascending $priority order (ties keep insertion order) — a tracking pixel should use a high priority (e.g. 999) to guarantee it renders after anything else appended.
 
 | Param | Type | Description |
 |---|---|---|
@@ -4362,7 +4642,9 @@ Sets an explicit HTML body, bypassing Twig rendering.
 public function text(string $text): self
 ```
 
-Sets an explicit plain-text body. When not set, Mailer auto-generates one by stripping tags from the HTML body.
+Sets an explicit plain-text body.
+
+When not set, Mailer auto-generates one by stripping tags from the HTML body.
 
 | Param | Type | Description |
 |---|---|---|
@@ -4959,7 +5241,13 @@ public function getCorrelationId(): ?string
 
 *class* — `rafalmasiarek\DashboardKit\Mail\Mailer` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Mail/Mailer.php#L34)
 
-Sends outgoing emails by rendering Twig templates and delegating to a transport driver. Registered unconditionally in the DI container as Mailer::class. The active driver is determined by config['mailer']['driver']: 'smtp'  — SmtpDriver (rafalmasiarek/mailer, no PHPMailer dependency) 'null'  — NullDriver (logs and discards; default when unset) Adding a new driver: implement MailDriverInterface and add a case to the match expression in Dashboard::buildContainer(). Hooks emitted: mail_sending (MailMessage $message)               — before delivery, via HookRegistry::addListener() only; a listener may still mutate $message (e.g. appendBodyHtml()) and can never block delivery, since a throwing listener is caught and logged by HookRegistry::emit() itself mail_sent    (MailMessage $message)               — after successful delivery mail_failed  (MailMessage $message, \Throwable $e) — on delivery failure (exception is re-thrown)
+Sends outgoing emails by rendering Twig templates and delegating to a transport driver.
+
+Registered unconditionally in the DI container as Mailer::class. The active driver is determined by config['mailer']['driver']: 'smtp'  — SmtpDriver (rafalmasiarek/mailer, no PHPMailer dependency) 'null'  — NullDriver (logs and discards; default when unset)
+
+Adding a new driver: implement MailDriverInterface and add a case to the match expression in Dashboard::buildContainer().
+
+Hooks emitted: mail_sending (MailMessage $message)               — before delivery, via HookRegistry::addListener() only; a listener may still mutate $message (e.g. appendBodyHtml()) and can never block delivery, since a throwing listener is caught and logged by HookRegistry::emit() itself mail_sent    (MailMessage $message)               — after successful delivery mail_failed  (MailMessage $message, \Throwable $e) — on delivery failure (exception is re-thrown)
 
 implements [`MailerInterface`](#mailerinterface)
 
@@ -5006,7 +5294,9 @@ public function __construct(MailDriverInterface $driver, Twig $view, string $fro
 public function send(MailMessage $message): void
 ```
 
-Emits 'mail_sending', then renders the message, hands it off to the configured driver, and emits a result hook. Before anything else: emits 'mail_sending' with (MailMessage $message) — addListener()-only, so a plugin that wants to mutate $message before delivery (e.g. append a tracking pixel) always runs here, never as a replacement for this class's own MailerInterface binding. On success: emits 'mail_sent'   with (MailMessage $message). On failure: emits 'mail_failed' with (MailMessage $message, \Throwable $e), then re-throws.
+Emits 'mail_sending', then renders the message, hands it off to the configured driver, and emits a result hook.
+
+Before anything else: emits 'mail_sending' with (MailMessage $message) — addListener()-only, so a plugin that wants to mutate $message before delivery (e.g. append a tracking pixel) always runs here, never as a replacement for this class's own MailerInterface binding. On success: emits 'mail_sent'   with (MailMessage $message). On failure: emits 'mail_failed' with (MailMessage $message, \Throwable $e), then re-throws.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5030,7 +5320,9 @@ Emits 'mail_sending', then renders the message, hands it off to the configured d
 private function resolveBody(MailMessage $message): array
 ```
 
-Resolves the final HTML and plain-text bodies from the message. When a Twig template is set it takes precedence over an explicit html() body. The plain-text body is auto-generated from the rendered HTML when not explicitly set.
+Resolves the final HTML and plain-text bodies from the message.
+
+When a Twig template is set it takes precedence over an explicit html() body. The plain-text body is auto-generated from the rendered HTML when not explicitly set.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5091,7 +5383,9 @@ Strips HTML tags and normalises whitespace to produce a plain-text fallback.
 
 *interface* — `rafalmasiarek\DashboardKit\Mail\MailerInterface` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Mail/MailerInterface.php#L19)
 
-Sends outgoing emails rendered from a MailMessage. Bound in the DI container as Mailer::class (the concrete implementation) and MailerInterface::class (resolved to the same instance). Consumers should type-hint the interface, not Mailer directly, so an app can substitute a decorator (e.g. one that adds open-tracking) by overriding the MailerInterface::class binding after Dashboard::create() — the same pattern already used for RealIpResolver/GeoIpDriverInterface.
+Sends outgoing emails rendered from a MailMessage.
+
+Bound in the DI container as Mailer::class (the concrete implementation) and MailerInterface::class (resolved to the same instance). Consumers should type-hint the interface, not Mailer directly, so an app can substitute a decorator (e.g. one that adds open-tracking) by overriding the MailerInterface::class binding after Dashboard::create() — the same pattern already used for RealIpResolver/GeoIpDriverInterface.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -5108,7 +5402,9 @@ Sends outgoing emails rendered from a MailMessage. Bound in the DI container as 
 public function send(MailMessage $message): void
 ```
 
-Renders the message and hands it off to the configured transport driver. On success: emits 'mail_sent'   with (MailMessage $message). On failure: emits 'mail_failed' with (MailMessage $message, \Throwable $e), then re-throws.
+Renders the message and hands it off to the configured transport driver.
+
+On success: emits 'mail_sent'   with (MailMessage $message). On failure: emits 'mail_failed' with (MailMessage $message, \Throwable $e), then re-throws.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5165,7 +5461,9 @@ public function __construct(Auth $auth, string $dashboardUrlPrefix)
 public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
 ```
 
-Passes the request through if authenticated, redirects to /login otherwise. Appends a ?from= query parameter so the login controller can redirect back to the original URL after successful authentication.
+Passes the request through if authenticated, redirects to /login otherwise.
+
+Appends a ?from= query parameter so the login controller can redirect back to the original URL after successful authentication.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5180,7 +5478,9 @@ Passes the request through if authenticated, redirects to /login otherwise. Appe
 
 *class* — `rafalmasiarek\DashboardKit\Middleware\CsrfMiddleware` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Middleware/CsrfMiddleware.php#L22)
 
-Validates CSRF tokens on state-changing HTTP methods. Expects a hidden field named _csrf in the request body. The token is generated in Twig templates via {{ csrf.generate() }} using the 'csrf' Twig global. GET and HEAD requests are passed through without checking.
+Validates CSRF tokens on state-changing HTTP methods.
+
+Expects a hidden field named _csrf in the request body. The token is generated in Twig templates via {{ csrf.generate() }} using the 'csrf' Twig global. GET and HEAD requests are passed through without checking.
 
 implements `MiddlewareInterface`
 
@@ -5220,7 +5520,11 @@ public function __construct(Csrf $csrf, RealIpResolver $ipResolver)
 public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
 ```
 
-Validates the _csrf field for POST/PUT/PATCH/DELETE requests. For form submissions reads _csrf + _csrf_container from the parsed body. For JSON fetch requests (Content-Type: application/json) falls back to reading the same fields from the raw JSON body, also accepting the legacy csrf_token field name used by admin-requests.js. Returns HTTP 419 when the token is missing or invalid.
+Validates the _csrf field for POST/PUT/PATCH/DELETE requests.
+
+For form submissions reads _csrf + _csrf_container from the parsed body. For JSON fetch requests (Content-Type: application/json) falls back to reading the same fields from the raw JSON body, also accepting the legacy csrf_token field name used by admin-requests.js.
+
+Returns HTTP 419 when the token is missing or invalid.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5235,7 +5539,9 @@ Validates the _csrf field for POST/PUT/PATCH/DELETE requests. For form submissio
 
 *class* — `rafalmasiarek\DashboardKit\Middleware\RequestHeadersMiddleware` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Middleware/RequestHeadersMiddleware.php#L19)
 
-PSR-15 middleware that boots all registered RequestHeadersProcessor instances. Added to the Slim stack automatically by Dashboard when any logging channel has request_headers configured (globally or per-channel).
+PSR-15 middleware that boots all registered RequestHeadersProcessor instances.
+
+Added to the Slim stack automatically by Dashboard when any logging channel has request_headers configured (globally or per-channel).
 
 implements `MiddlewareInterface`
 
@@ -5293,7 +5599,11 @@ Boots all processors with the current request then passes control downstream.
 
 *class* — `rafalmasiarek\DashboardKit\Middleware\RoleMiddleware` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Middleware/RoleMiddleware.php#L25)
 
-Enforces role-based access on top of authentication. Must be used after AuthMiddleware — assumes the user is already logged in. Redirects to / with 403 status when the user's role is not in the allowed list. Module usage: 'auth_required' => 'admin' 'auth_required' => ['admin', 'editor']
+Enforces role-based access on top of authentication.
+
+Must be used after AuthMiddleware — assumes the user is already logged in. Redirects to / with 403 status when the user's role is not in the allowed list.
+
+Module usage: 'auth_required' => 'admin' 'auth_required' => ['admin', 'editor']
 
 implements `MiddlewareInterface`
 
@@ -5349,7 +5659,9 @@ Passes the request through if the current user's role is in the allowed list.
 
 *class* — `rafalmasiarek\DashboardKit\Middleware\SessionMiddleware` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Middleware/SessionMiddleware.php#L20)
 
-Ensures PHP session is started for every request. Must run before CsrfMiddleware so that $_SESSION is available when CSRF tokens are validated or generated.
+Ensures PHP session is started for every request.
+
+Must run before CsrfMiddleware so that $_SESSION is available when CSRF tokens are validated or generated.
 
 implements `MiddlewareInterface`
 
@@ -5383,7 +5695,9 @@ Starts the PHP session if not already active.
 
 *final class* — `rafalmasiarek\DashboardKit\Model\Collection` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Model/Collection.php#L20)
 
-Typed iterable wrapper for a list of Model instances or arbitrary values. Returned by Model::all(), Model::where()->get(), and relation methods. Implements standard PHP collection interfaces so it works in foreach, count(), and array-access contexts without casting to a plain array.
+Typed iterable wrapper for a list of Model instances or arbitrary values.
+
+Returned by Model::all(), Model::where()->get(), and relation methods. Implements standard PHP collection interfaces so it works in foreach, count(), and array-access contexts without casting to a plain array.
 
 implements `\Countable`, `\IteratorAggregate`, `\ArrayAccess`
 
@@ -5607,7 +5921,9 @@ Converts every Model item to an associative array; passes other values through.
 public function filter(callable $callback): static
 ```
 
-Returns a new collection containing only items for which the callback returns true. The resulting list is re-indexed starting from 0.
+Returns a new collection containing only items for which the callback returns true.
+
+The resulting list is re-indexed starting from 0.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5649,7 +5965,9 @@ Applies the callback to every item and returns a new collection of the results.
 public function pluck(string $key): array
 ```
 
-Extracts a single attribute from each item. Calls ->get($key) on Model instances; reads $item[$key] from arrays.
+Extracts a single attribute from each item.
+
+Calls ->get($key) on Model instances; reads $item[$key] from arrays.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5663,7 +5981,17 @@ Extracts a single attribute from each item. Calls ->get($key) on Model instances
 
 *abstract class* — `rafalmasiarek\DashboardKit\Model\Model` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Model/Model.php#L34)
 
-Abstract base class for all application database models. Wire the PDO connection once at boot time via setConnectionResolver() — typically called inside Dashboard::create() so models automatically use CachingPdo and benefit from transparent SELECT caching. Each concrete model must declare at minimum: protected static string $table = 'my_table'; Type casting is declared via: protected static array $casts = ['active' => 'bool', 'created_at' => 'datetime']; Supported cast types: int, float, bool, string, datetime (→ DateTimeImmutable), json, array (both decode JSON to associative array). Soft delete is not GDPR/RODO erasure — the row still exists physically. Use forceDelete() for real erasure, or anonymize columns if the row must be kept. For retention-based cleanup of trashed rows, see prunable()/prune().
+Abstract base class for all application database models.
+
+Wire the PDO connection once at boot time via setConnectionResolver() — typically called inside Dashboard::create() so models automatically use CachingPdo and benefit from transparent SELECT caching.
+
+Each concrete model must declare at minimum: protected static string $table = 'my_table';
+
+Type casting is declared via: protected static array $casts = ['active' => 'bool', 'created_at' => 'datetime'];
+
+Supported cast types: int, float, bool, string, datetime (→ DateTimeImmutable), json, array (both decode JSON to associative array).
+
+Soft delete is not GDPR/RODO erasure — the row still exists physically. Use forceDelete() for real erasure, or anonymize columns if the row must be kept. For retention-based cleanup of trashed rows, see prunable()/prune().
 
 **Depends on:** `\Closure`, `PDO`, [`ClockInterface`](#clockinterface)
 
@@ -5740,7 +6068,9 @@ Abstract base class for all application database models. Wire the PDO connection
 public static function setConnectionResolver(\Closure $resolver): void
 ```
 
-Registers the PDO factory used by all model classes. Pass a closure rather than the PDO instance directly so that the connection is not resolved until the first model query — important when Dashboard::create() wires models before the container is fully warm.
+Registers the PDO factory used by all model classes.
+
+Pass a closure rather than the PDO instance directly so that the connection is not resolved until the first model query — important when Dashboard::create() wires models before the container is fully warm.
 
 | Param | Type | Description |
 |---|---|---|
@@ -5795,7 +6125,9 @@ Returns the active clock, defaulting to SystemClock when setClock() was never ca
 public static function getTable(): string
 ```
 
-Returns the logical table name declared by the concrete model. Used by QueryBuilder to build SQL without accessing protected statics directly.
+Returns the logical table name declared by the concrete model.
+
+Used by QueryBuilder to build SQL without accessing protected statics directly.
 
 **Returns:** `string`
 
@@ -5892,7 +6224,9 @@ Returns all non-trashed rows in the table as a Collection of model instances.
 public static function where(string $column, mixed $operatorOrValue, mixed $value): QueryBuilder
 ```
 
-Starts a fluent WHERE chain for the model's table. When called with two arguments, '=' is assumed as the operator: Model::where('active', 1)        → WHERE `active` = ? Model::where('role', '!=', 'user') → WHERE `role` != ?
+Starts a fluent WHERE chain for the model's table.
+
+When called with two arguments, '=' is assumed as the operator: Model::where('active', 1)        → WHERE `active` = ? Model::where('role', '!=', 'user') → WHERE `role` != ?
 
 | Param | Type | Description |
 |---|---|---|
@@ -6331,7 +6665,9 @@ Returns all attributes as an associative array with casts applied.
 public function save(): bool
 ```
 
-Persists the model to the database. Issues INSERT when $exists is false; UPDATE when $exists is true. On successful INSERT, sets $exists = true and stores the last-insert-id when no primary-key value was provided in attributes. When $timestamps is enabled, createdAtColumn is set on insert (unless already present) and updatedAtColumn is set on every save.
+Persists the model to the database.
+
+Issues INSERT when $exists is false; UPDATE when $exists is true. On successful INSERT, sets $exists = true and stores the last-insert-id when no primary-key value was provided in attributes. When $timestamps is enabled, createdAtColumn is set on insert (unless already present) and updatedAtColumn is set on every save.
 
 **Returns:** `bool` — True on success.
 
@@ -6568,7 +6904,9 @@ Loads the single related model whose $ownerKey matches this model's $foreignKey 
 
 *final class* — `rafalmasiarek\DashboardKit\Model\QueryBuilder` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Model/QueryBuilder.php#L20)
 
-Fluent SELECT query builder for a model class or an ad-hoc table. Created by Model::where()/Model::on() and returned for method chaining. Column and table names are interpolated directly into SQL — callers must not pass user-supplied identifiers. Values are always bound as prepared-statement parameters, except Raw (emitted verbatim).
+Fluent SELECT query builder for a model class or an ad-hoc table.
+
+Created by Model::where()/Model::on() and returned for method chaining. Column and table names are interpolated directly into SQL — callers must not pass user-supplied identifiers. Values are always bound as prepared-statement parameters, except Raw (emitted verbatim).
 
 **Depends on:** `PDO`, [`ClockInterface`](#clockinterface)
 
@@ -6686,7 +7024,13 @@ Restricts the result to soft-deleted rows only.
 public function where(string $column, mixed $operatorOrValue, mixed $value): static
 ```
 
-Adds a WHERE condition. Multiple calls are combined with AND. When called with two arguments, '=' is assumed as the operator: ->where('active', 1)          → WHERE `active` = ? ->where('role', '!=', 'user') → WHERE `role` != ? A null value renders IS NULL / IS NOT NULL instead of binding a parameter. A Raw value is emitted verbatim instead of being bound: ->where('expires_at', '>', new Raw('NOW()')) $column is backtick-wrapped as one identifier — do not pass a qualified 'table.column' name here (use select()/join() for those).
+Adds a WHERE condition. Multiple calls are combined with AND.
+
+When called with two arguments, '=' is assumed as the operator: ->where('active', 1)          → WHERE `active` = ? ->where('role', '!=', 'user') → WHERE `role` != ?
+
+A null value renders IS NULL / IS NOT NULL instead of binding a parameter. A Raw value is emitted verbatim instead of being bound: ->where('expires_at', '>', new Raw('NOW()'))
+
+$column is backtick-wrapped as one identifier — do not pass a qualified 'table.column' name here (use select()/join() for those).
 
 | Param | Type | Description |
 |---|---|---|
@@ -6753,7 +7097,9 @@ Adds a WHERE column NOT IN (...) condition.
 public function whereRaw(string $sql, array $params): static
 ```
 
-Adds a raw WHERE fragment, ANDed with every other condition — an escape hatch for boolean logic where() can't express, e.g. an OR branch or an EXISTS(...) subquery: ->whereRaw('(created_by = ? OR EXISTS (SELECT 1 FROM t WHERE t.x = ?))', [$a, $b]) $sql is emitted verbatim (trusted, not user input) — wrap it in parentheses yourself when it contains OR, so it combines correctly with the implicit AND joining every WHERE condition.
+Adds a raw WHERE fragment, ANDed with every other condition — an escape hatch for boolean logic where() can't express, e.g. an OR branch or an EXISTS(...) subquery: ->whereRaw('(created_by = ? OR EXISTS (SELECT 1 FROM t WHERE t.x = ?))', [$a, $b])
+
+$sql is emitted verbatim (trusted, not user input) — wrap it in parentheses yourself when it contains OR, so it combines correctly with the implicit AND joining every WHERE condition.
 
 | Param | Type | Description |
 |---|---|---|
@@ -6844,7 +7190,9 @@ Adds a LEFT JOIN clause.
 public function joinOn(string $table, string $onSql): static
 ```
 
-Adds an INNER JOIN with an arbitrary raw ON clause — for a multi-column condition join() can't express in one (first, operator, second) triple: ->joinOn('esign_guest_invites', 'esign_guest_invites.envelope_id = esign_signers.envelope_id ' . 'AND esign_guest_invites.signer_id = esign_signers.signer_id') $onSql is emitted verbatim (trusted, not user input) — it compares columns to columns, not to bound values; put value comparisons in where()/whereRaw() instead.
+Adds an INNER JOIN with an arbitrary raw ON clause — for a multi-column condition join() can't express in one (first, operator, second) triple: ->joinOn('esign_guest_invites', 'esign_guest_invites.envelope_id = esign_signers.envelope_id ' . 'AND esign_guest_invites.signer_id = esign_signers.signer_id')
+
+$onSql is emitted verbatim (trusted, not user input) — it compares columns to columns, not to bound values; put value comparisons in where()/whereRaw() instead.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7320,7 +7668,9 @@ public function __construct(string $sql)
 
 *class* — `rafalmasiarek\DashboardKit\Module\ModuleRegistry` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Module/ModuleRegistry.php#L14)
 
-Discovers and indexes application modules from a directory tree. Each module is a directory containing a module.php file that returns a configuration array. The registry tracks template paths and provides filtered views for navbar rendering and scheduling.
+Discovers and indexes application modules from a directory tree.
+
+Each module is a directory containing a module.php file that returns a configuration array. The registry tracks template paths and provides filtered views for navbar rendering and scheduling.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
@@ -7346,7 +7696,9 @@ Discovers and indexes application modules from a directory tree. Each module is 
 public function discover(string $dir): void
 ```
 
-Scans a directory for module.php files and registers each module found. Calling discover() multiple times merges results — later calls override earlier ones when slugs collide, allowing user modules to shadow built-ins.
+Scans a directory for module.php files and registers each module found.
+
+Calling discover() multiple times merges results — later calls override earlier ones when slugs collide, allowing user modules to shadow built-ins.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7420,7 +7772,11 @@ Returns modules that should appear in the navigation bar.
 private static function resolvePath(array $module): ?string
 ```
 
-Resolves the effective navbar path for a module. Resolution order: 1. Explicit 'path' key. 2. For 'routes' modules: first GET route without dynamic segments ({param}). 3. Default: '/{slug}'. Returns null when a routes module has no static GET route — the navbar template should render the item as disabled in that case.
+Resolves the effective navbar path for a module.
+
+Resolution order: 1. Explicit 'path' key. 2. For 'routes' modules: first GET route without dynamic segments ({param}). 3. Default: '/{slug}'.
+
+Returns null when a routes module has no static GET route — the navbar template should render the item as disabled in that case.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7451,7 +7807,13 @@ Returns modules that define at least one scheduled task.
 
 *final class* — `rafalmasiarek\DashboardKit\Schema\DashboardUserColumnsProvider` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/DashboardUserColumnsProvider.php#L29)
 
-Declares the extra columns on the users table that dashboard-kit always requires. Pass unconditionally to Auth::createSchema() so that role and active exist regardless of which login extensions are registered: $auth->createSchema(new DashboardUserColumnsProvider(), ...); Column semantics: role       — 'user' or 'admin'; governs access to the /admin panel. active     — 1 = account usable, 0 = pending activation or manually disabled. Defaults to 0 (safe minimum). Code that creates immediately-usable accounts must set active = 1 explicitly (admin panel, registration without require_activation). updated_at — Timestamp of the last mutation to any column in this row. MySQL: maintained automatically via ON UPDATE CURRENT_TIMESTAMP. SQLite: must be updated explicitly by application code on writes.
+Declares the extra columns on the users table that dashboard-kit always requires.
+
+Pass unconditionally to Auth::createSchema() so that role and active exist regardless of which login extensions are registered:
+
+$auth->createSchema(new DashboardUserColumnsProvider(), ...);
+
+Column semantics: role       — 'user' or 'admin'; governs access to the /admin panel. active     — 1 = account usable, 0 = pending activation or manually disabled. Defaults to 0 (safe minimum). Code that creates immediately-usable accounts must set active = 1 explicitly (admin panel, registration without require_activation). updated_at — Timestamp of the last mutation to any column in this row. MySQL: maintained automatically via ON UPDATE CURRENT_TIMESTAMP. SQLite: must be updated explicitly by application code on writes.
 
 implements `SchemaProviderInterface`
 
@@ -7482,7 +7844,19 @@ public function additionalSchema(string $driver): array
 
 *final class* — `rafalmasiarek\DashboardKit\Schema\ModuleSchemaBuilder` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/ModuleSchemaBuilder.php#L59)
 
-Builds and executes CREATE TABLE IF NOT EXISTS statements from a declarative array. Supports MySQL and SQLite. Schema arrays are defined in module.php under the 'schema' key and processed by SchemaStateManager on every boot. System columns injected automatically (unless already defined by the user): id         — CHAR(36) NOT NULL, PRIMARY KEY (UUID v4, application-generated) created_at — DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP updated_at — DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, plus ON UPDATE CURRENT_TIMESTAMP on MySQL only (no SQLite equivalent), when 'timestamps' resolves to true (see constructor). deleted_at — DATETIME NULL DEFAULT NULL, matching Model's $softDeletes convention, when 'soft_deletes' resolves to true. A table's own 'timestamps'/'soft_deletes' key always wins; when a table doesn't set one, it falls back to this instance's $defaultTimestamps/ $defaultSoftDeletes constructor arguments — set by the app that constructs this builder (see Dashboard::initModuleSchemas() and its 'schema.timestamps'/'schema.soft_deletes' config keys), not hardcoded here. Table definition format: 'schema' => [ 'my_table' => [ 'timestamps'   => true,                    // override this builder's default 'soft_deletes' => true,                    // override this builder's default 'columns' => [ 'user_id' => ['type' => 'id_ref',      'null' => false], 'label'   => ['type' => 'varchar(255)', 'null' => false], 'note'    => ['type' => 'text',         'default' => null], ], 'indexes' => [ // Simple format (non-unique index): 'idx_user_id'  => ['user_id'], // Associative format (supports unique): 'uniq_label'   => ['columns' => ['label'], 'unique' => true], // Both formats may be mixed in one table. ], 'foreign_keys' => [ ['column' => 'user_id', 'references' => 'users', 'on' => 'id', 'on_delete' => 'CASCADE'], ], ], ] Special column type 'id_ref' always resolves to CHAR(36) regardless of driver, matching the UUID-based primary key used for all module tables.
+Builds and executes CREATE TABLE IF NOT EXISTS statements from a declarative array.
+
+Supports MySQL and SQLite. Schema arrays are defined in module.php under the 'schema' key and processed by SchemaStateManager on every boot.
+
+System columns injected automatically (unless already defined by the user): id         — CHAR(36) NOT NULL, PRIMARY KEY (UUID v4, application-generated) created_at — DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP updated_at — DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, plus ON UPDATE CURRENT_TIMESTAMP on MySQL only (no SQLite equivalent), when 'timestamps' resolves to true (see constructor). deleted_at — DATETIME NULL DEFAULT NULL, matching Model's $softDeletes convention, when 'soft_deletes' resolves to true.
+
+A table's own 'timestamps'/'soft_deletes' key always wins; when a table doesn't set one, it falls back to this instance's $defaultTimestamps/ $defaultSoftDeletes constructor arguments — set by the app that constructs this builder (see Dashboard::initModuleSchemas() and its 'schema.timestamps'/'schema.soft_deletes' config keys), not hardcoded here.
+
+Table definition format:
+
+'schema' => [ 'my_table' => [ 'timestamps'   => true,                    // override this builder's default 'soft_deletes' => true,                    // override this builder's default 'columns' => [ 'user_id' => ['type' => 'id_ref',      'null' => false], 'label'   => ['type' => 'varchar(255)', 'null' => false], 'note'    => ['type' => 'text',         'default' => null], ], 'indexes' => [ // Simple format (non-unique index): 'idx_user_id'  => ['user_id'], // Associative format (supports unique): 'uniq_label'   => ['columns' => ['label'], 'unique' => true], // Both formats may be mixed in one table. ], 'foreign_keys' => [ ['column' => 'user_id', 'references' => 'users', 'on' => 'id', 'on_delete' => 'CASCADE'], ], ], ]
+
+Special column type 'id_ref' always resolves to CHAR(36) regardless of driver, matching the UUID-based primary key used for all module tables.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -7546,7 +7920,9 @@ Executes CREATE TABLE IF NOT EXISTS for every table in the schema definition.
 public function statementsFor(string $table, array $definition, string $driver): array
 ```
 
-Generates all SQL statements needed to create one table. For MySQL, indexes and foreign keys are emitted inline inside CREATE TABLE. For SQLite, indexes are emitted as separate CREATE INDEX IF NOT EXISTS statements.
+Generates all SQL statements needed to create one table.
+
+For MySQL, indexes and foreign keys are emitted inline inside CREATE TABLE. For SQLite, indexes are emitted as separate CREATE INDEX IF NOT EXISTS statements.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7569,7 +7945,9 @@ Generates all SQL statements needed to create one table. For MySQL, indexes and 
 public function declaredColumns(array $definition, string $driver): array
 ```
 
-Returns all declared column DDL fragments keyed by column name, after auto-injection. Used by SchemaStateManager to detect missing columns and generate ALTER TABLE statements.
+Returns all declared column DDL fragments keyed by column name, after auto-injection.
+
+Used by SchemaStateManager to detect missing columns and generate ALTER TABLE statements.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7591,7 +7969,11 @@ Returns all declared column DDL fragments keyed by column name, after auto-injec
 private function expandDefinition(array $definition): array
 ```
 
-Expands a raw table definition by injecting system columns. Injection rules: - 'id'         prepended as CHAR(36) NOT NULL (UUID PK) unless the user defines their own 'id' column, their own 'primary', or sets 'no_id' => true (for a table whose PK is a different column, e.g. a token string, or a composite-key junction table with no single PK column at all). - 'created_at' appended as DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP if not defined. - 'updated_at' appended with ON UPDATE CURRENT_TIMESTAMP if 'timestamps' resolves to true (table's own key, falling back to $defaultTimestamps) and not already defined. - 'deleted_at' appended as DATETIME NULL DEFAULT NULL if 'soft_deletes' resolves to true (table's own key, falling back to $defaultSoftDeletes) and not already defined. User-defined columns always take priority over injected ones.
+Expands a raw table definition by injecting system columns.
+
+Injection rules: - 'id'         prepended as CHAR(36) NOT NULL (UUID PK) unless the user defines their own 'id' column, their own 'primary', or sets 'no_id' => true (for a table whose PK is a different column, e.g. a token string, or a composite-key junction table with no single PK column at all). - 'created_at' appended as DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP if not defined. - 'updated_at' appended with ON UPDATE CURRENT_TIMESTAMP if 'timestamps' resolves to true (table's own key, falling back to $defaultTimestamps) and not already defined. - 'deleted_at' appended as DATETIME NULL DEFAULT NULL if 'soft_deletes' resolves to true (table's own key, falling back to $defaultSoftDeletes) and not already defined.
+
+User-defined columns always take priority over injected ones.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7656,7 +8038,9 @@ Builds a FOREIGN KEY constraint fragment.
 private function defaultFragment(array $col): string
 ```
 
-Generates the DEFAULT fragment for a column definition. Raw SQL expressions (CURRENT_TIMESTAMP, NULL) are emitted unquoted.
+Generates the DEFAULT fragment for a column definition.
+
+Raw SQL expressions (CURRENT_TIMESTAMP, NULL) are emitted unquoted.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7677,7 +8061,9 @@ Generates the DEFAULT fragment for a column definition. Raw SQL expressions (CUR
 private function parseIndexDef(array $indexDef): array
 ```
 
-Parses an index definition into a column list and a unique flag. Supports two formats: - Simple (legacy): `['col1', 'col2']`             — non-unique - Associative:     `['columns' => ['col1'], 'unique' => true]`
+Parses an index definition into a column list and a unique flag.
+
+Supports two formats: - Simple (legacy): `['col1', 'col2']`             — non-unique - Associative:     `['columns' => ['col1'], 'unique' => true]`
 
 | Param | Type | Description |
 |---|---|---|
@@ -7698,7 +8084,9 @@ Parses an index definition into a column list and a unique flag. Supports two fo
 private function mapType(string $type, string $driver): string
 ```
 
-Maps a generic type name to a driver-specific SQL type. 'id_ref' always resolves to CHAR(36) to match the UUID-based primary key convention. SQLite uses type affinity: integers → INTEGER, strings → TEXT, floats → REAL.
+Maps a generic type name to a driver-specific SQL type.
+
+'id_ref' always resolves to CHAR(36) to match the UUID-based primary key convention. SQLite uses type affinity: integers → INTEGER, strings → TEXT, floats → REAL.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7713,7 +8101,11 @@ Maps a generic type name to a driver-specific SQL type. 'id_ref' always resolves
 
 *final class* — `rafalmasiarek\DashboardKit\Schema\PasswordResetSchemaProvider` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/PasswordResetSchemaProvider.php#L18)
 
-Declares the password_resets table required by the password-reset flow. Pass to Auth::createSchema() only when password_reset is enabled: $auth->createSchema(new DashboardUserColumnsProvider(), new PasswordResetSchemaProvider(), ...);
+Declares the password_resets table required by the password-reset flow.
+
+Pass to Auth::createSchema() only when password_reset is enabled:
+
+$auth->createSchema(new DashboardUserColumnsProvider(), new PasswordResetSchemaProvider(), ...);
 
 implements `SchemaProviderInterface`
 
@@ -7744,7 +8136,9 @@ public function additionalSchema(string $driver): array
 
 *final class* — `rafalmasiarek\DashboardKit\Schema\SchemaInspector` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaInspector.php#L17)
 
-Reads the actual column list of an existing database table. Used by SchemaStateManager to detect columns missing from the live schema so that ALTER TABLE ADD COLUMN statements can be generated for them.
+Reads the actual column list of an existing database table.
+
+Used by SchemaStateManager to detect columns missing from the live schema so that ALTER TABLE ADD COLUMN statements can be generated for them.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -7763,7 +8157,9 @@ Reads the actual column list of an existing database table. Used by SchemaStateM
 public function columnNames(string $table, PDO $pdo): array
 ```
 
-Returns the column names that currently exist in the given table. Returns an empty array when the table does not exist yet.
+Returns the column names that currently exist in the given table.
+
+Returns an empty array when the table does not exist yet.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7822,7 +8218,13 @@ Reads column names from PRAGMA table_info for SQLite.
 
 *final class* — `rafalmasiarek\DashboardKit\Schema\SchemaStateManager` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L31)
 
-Manages module schema lifecycle: creation, column diffing, and state tracking. On every boot, SchemaStateManager compares a hash of each table's declared schema (folded together with the injected ModuleSchemaBuilder's own default flags, so a config-level default change invalidates every table that relies on it) against the hash stored in `_schema_state`. Tables whose hash has not changed are skipped entirely — no INFORMATION_SCHEMA queries, no ALTER TABLE. Only tables with a changed or missing hash go through the full sync cycle: 1. CREATE TABLE IF NOT EXISTS  (idempotent, driver-specific DDL via ModuleSchemaBuilder) 2. Introspect actual columns   (SchemaInspector — only on hash mismatch) 3. ALTER TABLE ADD COLUMN      (only for columns declared but absent in DB) 4. Upsert _schema_state        (new hash + column count + timestamp) Columns are never dropped or modified — only added. New NOT NULL columns added to tables with existing rows must declare a DEFAULT value.
+Manages module schema lifecycle: creation, column diffing, and state tracking.
+
+On every boot, SchemaStateManager compares a hash of each table's declared schema (folded together with the injected ModuleSchemaBuilder's own default flags, so a config-level default change invalidates every table that relies on it) against the hash stored in `_schema_state`. Tables whose hash has not changed are skipped entirely — no INFORMATION_SCHEMA queries, no ALTER TABLE. Only tables with a changed or missing hash go through the full sync cycle:
+
+1. CREATE TABLE IF NOT EXISTS  (idempotent, driver-specific DDL via ModuleSchemaBuilder) 2. Introspect actual columns   (SchemaInspector — only on hash mismatch) 3. ALTER TABLE ADD COLUMN      (only for columns declared but absent in DB) 4. Upsert _schema_state        (new hash + column count + timestamp)
+
+Columns are never dropped or modified — only added. New NOT NULL columns added to tables with existing rows must declare a DEFAULT value.
 
 **Depends on:** `PDO`, [`ModuleSchemaBuilder`](#moduleschemabuilder), [`SchemaInspector`](#schemainspector), [`ClockInterface`](#clockinterface)
 
@@ -7887,7 +8289,9 @@ Syncs all module schemas against the live database.
 private function forAlter(string $colDdl, string $driver): string
 ```
 
-Adapts a column DDL fragment for use in ALTER TABLE ADD COLUMN. SQLite rejects a non-constant default (CURRENT_TIMESTAMP included) on ADD COLUMN, even though the exact same default is accepted on CREATE TABLE — "Cannot add a column with non-constant default". Substituted with a literal snapshot of now, so the backfill succeeds; the column's default for any future INSERT on SQLite is this same frozen literal, a known, narrower version of the "no ON UPDATE equivalent on SQLite" limitation already documented on ModuleSchemaBuilder. MySQL accepts CURRENT_TIMESTAMP on ADD COLUMN natively and is left untouched.
+Adapts a column DDL fragment for use in ALTER TABLE ADD COLUMN.
+
+SQLite rejects a non-constant default (CURRENT_TIMESTAMP included) on ADD COLUMN, even though the exact same default is accepted on CREATE TABLE — "Cannot add a column with non-constant default". Substituted with a literal snapshot of now, so the backfill succeeds; the column's default for any future INSERT on SQLite is this same frozen literal, a known, narrower version of the "no ON UPDATE equivalent on SQLite" limitation already documented on ModuleSchemaBuilder. MySQL accepts CURRENT_TIMESTAMP on ADD COLUMN natively and is left untouched.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7951,7 +8355,9 @@ Loads stored hashes for all given table names in a single query.
 private function ensureSystemTables(string $driver): void
 ```
 
-Creates all system tables required by the dashboard infrastructure. Tables created (all prefixed with underscore to avoid collisions): _schema_state  — hash + column count per module table; drives the schema sync fast path. _table_version — monotonic write counter per table; used by TableVersionTracker for version-keyed cache invalidation. _query_cache   — serialized query results with TTL; used by QueryCacheStore.
+Creates all system tables required by the dashboard infrastructure.
+
+Tables created (all prefixed with underscore to avoid collisions): _schema_state  — hash + column count per module table; drives the schema sync fast path. _table_version — monotonic write counter per table; used by TableVersionTracker for version-keyed cache invalidation. _query_cache   — serialized query results with TTL; used by QueryCacheStore.
 
 | Param | Type | Description |
 |---|---|---|
@@ -7986,7 +8392,25 @@ Inserts or updates the state record for one table.
 
 *final class* — `rafalmasiarek\DashboardKit\Schema\SeedRunner` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SeedRunner.php#L73)
 
-Runs declarative seed definitions against the live database. Seeds are idempotent: each row is skipped when a matching record already exists (matched by the 'match' key). Only missing rows are inserted. ## References between seeds Seeds run in definition order. A row may declare a `#ref` alias that makes its resolved `id` available to later rows via `@ref:alias.field` placeholders. 'users' => [ 'rows' => [ ['email' => 'admin@example.com', ..., '#ref' => 'admin'], ], ], 'tibia_user_prefs' => [ 'rows' => [ ['user_id' => '@ref:admin.id', 'notify_daily' => 1], ], ], `#ref` is stripped before insertion. `@ref:alias.field` is resolved against the stored column map of the referenced row (including the generated `id`). If the ref alias is unknown the placeholder resolves to `null`. ## Format <code> 'seed' => [ 'users' => [ 'match'   => 'email',        // unique column to check before inserting 'with_id' => true,           // auto-generate UUID for id if absent (default: true) 'rows'    => [ [ 'email'         => 'admin@example.com', 'role'          => 'admin', 'active'        => 1, 'password_hash' => password_hash('secret', PASSWORD_BCRYPT), '#ref'          => 'admin', ], ], ], 'api_scopes' => [ 'match'   => 'name', 'with_id' => false,          // table uses AUTO_INCREMENT — skip UUID injection 'rows'    => [ ['name' => 'shorts:read',  'description' => 'Read short links'], ['name' => 'shorts:write', 'description' => 'Manage short links'], ], ], ], </code> 'with_id' defaults to true. Set it to false for tables whose id column is AUTO_INCREMENT (i.e. tables that declare id explicitly in their schema columns instead of relying on the framework's UUID auto-injection). 'created_at' is never auto-injected: tables created by ModuleSchemaBuilder always have DEFAULT CURRENT_TIMESTAMP on that column, so it is optional in seed rows and the database fills it in automatically.
+Runs declarative seed definitions against the live database.
+
+Seeds are idempotent: each row is skipped when a matching record already exists (matched by the 'match' key). Only missing rows are inserted.
+
+## References between seeds
+
+Seeds run in definition order. A row may declare a `#ref` alias that makes its resolved `id` available to later rows via `@ref:alias.field` placeholders.
+
+'users' => [ 'rows' => [ ['email' => 'admin@example.com', ..., '#ref' => 'admin'], ], ], 'tibia_user_prefs' => [ 'rows' => [ ['user_id' => '@ref:admin.id', 'notify_daily' => 1], ], ],
+
+`#ref` is stripped before insertion. `@ref:alias.field` is resolved against the stored column map of the referenced row (including the generated `id`). If the ref alias is unknown the placeholder resolves to `null`.
+
+## Format
+
+<code> 'seed' => [ 'users' => [ 'match'   => 'email',        // unique column to check before inserting 'with_id' => true,           // auto-generate UUID for id if absent (default: true) 'rows'    => [ [ 'email'         => 'admin@example.com', 'role'          => 'admin', 'active'        => 1, 'password_hash' => password_hash('secret', PASSWORD_BCRYPT), '#ref'          => 'admin', ], ], ], 'api_scopes' => [ 'match'   => 'name', 'with_id' => false,          // table uses AUTO_INCREMENT — skip UUID injection 'rows'    => [ ['name' => 'shorts:read',  'description' => 'Read short links'], ['name' => 'shorts:write', 'description' => 'Manage short links'], ], ], ], </code>
+
+'with_id' defaults to true. Set it to false for tables whose id column is AUTO_INCREMENT (i.e. tables that declare id explicitly in their schema columns instead of relying on the framework's UUID auto-injection).
+
+'created_at' is never auto-injected: tables created by ModuleSchemaBuilder always have DEFAULT CURRENT_TIMESTAMP on that column, so it is optional in seed rows and the database fills it in automatically.
 
 **Depends on:** `PDO`
 
@@ -8026,7 +8450,9 @@ public function __construct(PDO $pdo, string $tablePrefix)
 public function run(array $seeds): void
 ```
 
-Execute all seed definitions in order. Seeds run in PHP array order. Rows tagged with '#ref' register their resolved id so that subsequent rows can use '@ref:alias.field' placeholders.
+Execute all seed definitions in order.
+
+Seeds run in PHP array order. Rows tagged with '#ref' register their resolved id so that subsequent rows can use '@ref:alias.field' placeholders.
 
 | Param | Type | Description |
 |---|---|---|
@@ -8045,7 +8471,11 @@ Execute all seed definitions in order. Seeds run in PHP array order. Rows tagged
 private function insertIfMissing(string $table, array $row, string $matchKey, bool $withId, bool $ignoreDuplicates): string|null
 ```
 
-Insert a row only when no matching record exists. When $withId is true the existence check fetches the existing id so it can be registered as a ref. When $withId is false (AUTO_INCREMENT / no UUID id column) COUNT(*) is used and the method returns null — those tables have nothing to resolve via '@ref:'. When $matchKey is empty the check is skipped and the row is always inserted.
+Insert a row only when no matching record exists.
+
+When $withId is true the existence check fetches the existing id so it can be registered as a ref. When $withId is false (AUTO_INCREMENT / no UUID id column) COUNT(*) is used and the method returns null — those tables have nothing to resolve via '@ref:'.
+
+When $matchKey is empty the check is skipped and the row is always inserted.
 
 | Param | Type | Description |
 |---|---|---|
@@ -8084,7 +8514,11 @@ Generate a UUID v4 string.
 
 *final class* — `rafalmasiarek\DashboardKit\Schema\UserFieldsSchemaProvider` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/UserFieldsSchemaProvider.php#L19)
 
-Declares ALTER TABLE statements for project-configured custom user fields. Pass to Auth::createSchema() so that extra profile columns are created alongside the core schema: $auth->createSchema(..., new UserFieldsSchemaProvider($userFields));
+Declares ALTER TABLE statements for project-configured custom user fields.
+
+Pass to Auth::createSchema() so that extra profile columns are created alongside the core schema:
+
+$auth->createSchema(..., new UserFieldsSchemaProvider($userFields));
 
 implements `SchemaProviderInterface`
 
@@ -8196,7 +8630,9 @@ private function __construct()
 public static function addValue(?string $value): void
 ```
 
-Register a single secret value. No-op when the value is null, empty, or shorter than MIN_LEN.
+Register a single secret value.
+
+No-op when the value is null, empty, or shorter than MIN_LEN.
 
 | Param | Type | Description |
 |---|---|---|
@@ -8234,7 +8670,9 @@ Register multiple secret values at once.
 public static function primeFromConfig(array $config): void
 ```
 
-Recursively scan a config array and register values whose key path looks sensitive. Matched key path segments (case-insensitive): secret, password, passwd, pwd, token, api_key, api-key, smtp.*password, _key, _pass, _hash, _salt, _pem, _kek, credential
+Recursively scan a config array and register values whose key path looks sensitive.
+
+Matched key path segments (case-insensitive): secret, password, passwd, pwd, token, api_key, api-key, smtp.*password, _key, _pass, _hash, _salt, _pem, _kek, credential
 
 | Param | Type | Description |
 |---|---|---|
@@ -8253,7 +8691,9 @@ Recursively scan a config array and register values whose key path looks sensiti
 public static function redactValues(string $message): string
 ```
 
-Replace all registered secret values in a string with "****". Returns the original string unchanged when no secrets are registered.
+Replace all registered secret values in a string with "****".
+
+Returns the original string unchanged when no secrets are registered.
 
 | Param | Type | Description |
 |---|---|---|
@@ -8274,7 +8714,9 @@ Replace all registered secret values in a string with "****". Returns the origin
 public static function primeFromEnv(): void
 ```
 
-Scan $_ENV and $_SERVER for keys that look sensitive and register their values. Uses the same key pattern as the Whoops error-page blacklist in Dashboard.
+Scan $_ENV and $_SERVER for keys that look sensitive and register their values.
+
+Uses the same key pattern as the Whoops error-page blacklist in Dashboard.
 
 </details>
 
@@ -8297,7 +8739,11 @@ Clear all registered values (primarily useful in tests).
 
 *final class* — `rafalmasiarek\DashboardKit\Transport\LazyPhpSessionTransport` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Transport/LazyPhpSessionTransport.php#L24)
 
-Session transport that defers session_start() until the session is first accessed. The default PhpSessionTransport calls session_start() inside initialize(), which is invoked by Auth::__construct(). When Auth is resolved eagerly during container bootstrap — before any request middleware runs — any PHP notice or deprecation written to output by the DI container causes "headers already sent", making session_start() fail. This transport skips initialize() as a no-op. The session is started lazily on the first actual read or write, by which point the SessionMiddleware has already run and the session is active — making this a safe no-op itself.
+Session transport that defers session_start() until the session is first accessed.
+
+The default PhpSessionTransport calls session_start() inside initialize(), which is invoked by Auth::__construct(). When Auth is resolved eagerly during container bootstrap — before any request middleware runs — any PHP notice or deprecation written to output by the DI container causes "headers already sent", making session_start() fail.
+
+This transport skips initialize() as a no-op. The session is started lazily on the first actual read or write, by which point the SessionMiddleware has already run and the session is active — making this a safe no-op itself.
 
 implements `TokenTransportInterface`
 
@@ -8416,7 +8862,13 @@ Starts the PHP session if not yet active.
 
 *class* — `rafalmasiarek\DashboardKit\Twig\CsrfExtension` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Twig/CsrfExtension.php#L27)
 
-Twig extension that exposes the csrf_field() function for use in templates. Usage in any form: {{ csrf_field('login') }} Renders via the package's own HtmlHelper::input(), which emits: <input type="hidden" name="_csrf" value="GENERATED_TOKEN"> <input type="hidden" name="_csrf_container" value="login"> <input type="hidden" name="_csrf_proof" value="PROOF">   (only when a session-bound proof is available) The container name isolates tokens per form — a token generated for 'login' cannot be replayed on 'register' or any module form.
+Twig extension that exposes the csrf_field() function for use in templates.
+
+Usage in any form: {{ csrf_field('login') }}
+
+Renders via the package's own HtmlHelper::input(), which emits: <input type="hidden" name="_csrf" value="GENERATED_TOKEN"> <input type="hidden" name="_csrf_container" value="login"> <input type="hidden" name="_csrf_proof" value="PROOF">   (only when a session-bound proof is available)
+
+The container name isolates tokens per form — a token generated for 'login' cannot be replayed on 'register' or any module form.
 
 extends `AbstractExtension`
 
@@ -8472,7 +8924,9 @@ public function getFunctions(): array
 public function renderField(string $container, ?string $ip, ?string $userAgent): string
 ```
 
-Renders the hidden CSRF inputs for a named container. $ip defaults to the resolved real client IP (see RealIpResolver above); $userAgent defaults to Csrf's own auto-detection. Both accept an explicit override for callers with a reason to bind the token to something other than the current request (e.g. issuing a token server-side, outside of a normal request/response cycle).
+Renders the hidden CSRF inputs for a named container.
+
+$ip defaults to the resolved real client IP (see RealIpResolver above); $userAgent defaults to Csrf's own auto-detection. Both accept an explicit override for callers with a reason to bind the token to something other than the current request (e.g. issuing a token server-side, outside of a normal request/response cycle).
 
 | Param | Type | Description |
 |---|---|---|
@@ -8523,7 +8977,9 @@ public function getFunctions(): array
 public function gravatarUrl(string $email, int $size): string
 ```
 
-Returns the Gravatar URL for the given email address. Falls back to identicon when no Gravatar is registered.
+Returns the Gravatar URL for the given email address.
+
+Falls back to identicon when no Gravatar is registered.
 
 | Param | Type | Description |
 |---|---|---|
@@ -8757,7 +9213,13 @@ Returns a minute slot key (YmdHi) for a unix timestamp in this clock's timezone.
 
 *class* — `rafalmasiarek\DashboardKit\Utils\PasswordStrength` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Utils/PasswordStrength.php#L22)
 
-Configurable password strength scorer returning a score in the range 0–4. Rules are named arrays merged recursively with DEFAULT_RULES. Pass only the keys you want to override — everything else inherits the default. Scoring pipeline: 1. Forbidden characters → instant score 0 (no further evaluation). 2. Positive bonuses: min_length, diversity, digit_ratio, special_ratio. 3. Soft penalties: no_repeats, no_sequences (subtracted from bonus total). 4. final = max(0, earned − penalties) / max_possible × 5, clamped to 0–4. The companion JavaScript in register.twig mirrors this logic exactly using the resolved rule set serialised as JSON, so client-side and server-side always agree.
+Configurable password strength scorer returning a score in the range 0–4.
+
+Rules are named arrays merged recursively with DEFAULT_RULES. Pass only the keys you want to override — everything else inherits the default.
+
+Scoring pipeline: 1. Forbidden characters → instant score 0 (no further evaluation). 2. Positive bonuses: min_length, diversity, digit_ratio, special_ratio. 3. Soft penalties: no_repeats, no_sequences (subtracted from bonus total). 4. final = max(0, earned − penalties) / max_possible × 5, clamped to 0–4.
+
+The companion JavaScript in register.twig mirrors this logic exactly using the resolved rule set serialised as JSON, so client-side and server-side always agree.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
@@ -8797,7 +9259,9 @@ Returns the strength score for the given password.
 private static function hasSequence(string $password, int $length): bool
 ```
 
-Returns whether the password contains an ascending or descending character sequence of at least the given length (case-insensitive). Examples (length=3): "abc", "XYZ", "321", "cba" all match.
+Returns whether the password contains an ascending or descending character sequence of at least the given length (case-insensitive).
+
+Examples (length=3): "abc", "XYZ", "321", "cba" all match.
 
 | Param | Type | Description |
 |---|---|---|
@@ -8812,7 +9276,9 @@ Returns whether the password contains an ascending or descending character seque
 
 *final class* — `rafalmasiarek\DashboardKit\Utils\SystemClock` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Utils/SystemClock.php#L20)
 
-Default ClockInterface — plain system time, no timezone awareness. Used when nothing else is bound to ClockInterface::class. An app with its own timezone-aware clock should override this binding after Dashboard::create() — the same pattern already used for MailerInterface, RealIpResolver, and GeoIpDriverInterface.
+Default ClockInterface — plain system time, no timezone awareness.
+
+Used when nothing else is bound to ClockInterface::class. An app with its own timezone-aware clock should override this binding after Dashboard::create() — the same pattern already used for MailerInterface, RealIpResolver, and GeoIpDriverInterface.
 
 implements [`ClockInterface`](#clockinterface)
 
@@ -9127,7 +9593,13 @@ Returns whether the given string is a valid UUID v4.
 
 *final class* — `rafalmasiarek\DashboardKit\Utils\UuidUserIdPolicy` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Utils/UuidUserIdPolicy.php#L22)
 
-Assigns a UUID v4 string as the user ID on creation. Use this policy when the users table should use a CHAR(36) primary key instead of an integer auto-increment column. Pass to PdoUserStorage: new PdoUserStorage($pdo, new UuidUserIdPolicy()) The schema is created automatically by Auth::createSchema() or PdoUserStorage::createSchema() using the column definitions below.
+Assigns a UUID v4 string as the user ID on creation.
+
+Use this policy when the users table should use a CHAR(36) primary key instead of an integer auto-increment column. Pass to PdoUserStorage:
+
+new PdoUserStorage($pdo, new UuidUserIdPolicy())
+
+The schema is created automatically by Auth::createSchema() or PdoUserStorage::createSchema() using the column definitions below.
 
 implements `UserIdPolicyInterface`
 
