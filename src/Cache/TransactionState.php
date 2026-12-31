@@ -10,7 +10,7 @@ namespace rafalmasiarek\DashboardKit\Cache;
  * Acts as a coordination bag: CachingPdo sets $active on begin/commit/rollback;
  * CachingStatement reads $active to decide whether to skip the cache and appends
  * to $dirtyTables instead of bumping immediately. CachingPdo flushes accumulated
- * dirty tables to TableVersionTracker on commit and discards them on rollback.
+ * dirty tables to the cache driver's bump() on commit and discards them on rollback.
  *
  * Passed by object handle so mutations in CachingPdo are immediately visible
  * in every CachingStatement prepared from the same connection.
@@ -30,7 +30,7 @@ final class TransactionState
      * Tables touched by writes during the active transaction.
      *
      * Accumulated by CachingStatement and CachingPdo::exec() during a transaction.
-     * Flushed to TableVersionTracker on commit; discarded on rollback.
+     * Bumped through the cache driver on commit; discarded on rollback.
      *
      * @var list<string>
      */

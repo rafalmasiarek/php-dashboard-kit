@@ -13,7 +13,7 @@ use rafalmasiarek\DashboardKit\Http\RequestTimingMiddleware;
 use rafalmasiarek\DashboardKit\Http\SafeErrorHandler;
 use rafalmasiarek\DashboardKit\Security\SecretRegistry;
 use rafalmasiarek\DashboardKit\Cache\CachingPdo;
-use rafalmasiarek\DashboardKit\Cache\Driver\PdoQueryCacheDriver;
+use rafalmasiarek\DashboardKit\Cache\QueryCacheDriverFactory;
 use rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface;
 use rafalmasiarek\DashboardKit\Schema\DashboardUserColumnsProvider;
 use rafalmasiarek\DashboardKit\Schema\ModuleSchemaBuilder;
@@ -500,10 +500,6 @@ class Dashboard
         $pdoPass = getenv('DB_PASS') ?: 'root';
         $pdoOpts = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION];
 
-        // Raw connection used by system infrastructure (PdoQueryCacheDriver).
-        // Bypasses CachingPdo to avoid a circular dependency during container resolution.
-        $container->set('pdo.raw', static fn() => new PDO($pdoDsn, $pdoUser, $pdoPass, $pdoOpts));
-
         // Default clock — plain system time. An app with its own timezone-aware
         // clock overrides this binding after Dashboard::create() (and re-calls
         // Model::setClock() with the override, since that's resolved eagerly below).
@@ -515,14 +511,22 @@ class Dashboard
             static fn() => new \rafalmasiarek\DashboardKit\Utils\TimezoneClock(),
         );
 
-        $container->set(QueryCacheDriverInterface::class, static fn(ContainerInterface $c) =>
-            new PdoQueryCacheDriver($c->get('pdo.raw'), $c->get(\Psr\Clock\ClockInterface::class))
-        );
+        // Query cache: 'null' (default) disables it; 'pdo' stores it in the database on a
+        // dedicated connection opened only on first cache use, never on the application's.
+        $cacheConfig  = (array) ($config['query_cache'] ?? []);
+        $cacheFactory = new QueryCacheDriverFactory($cacheConfig['driver'] ?? null);
+        $cacheTtl     = max(1, (int) ($cacheConfig['ttl'] ?? 300));
+
+        $container->set(QueryCacheDriverInterface::class, static fn(ContainerInterface $c) => $cacheFactory->create(
+            $c,
+            static fn(): PDO => new PDO($pdoDsn, $pdoUser, $pdoPass, $pdoOpts),
+            $c->get(\Psr\Clock\ClockInterface::class),
+        ));
 
         $tablePrefix = (string) ($config['table_prefix'] ?? '');
         $container->set('db.table_prefix', static fn() => $tablePrefix);
 
-        // Application-facing PDO: caches SELECT results and invalidates by tag on writes.
+        // The single application connection; with the null driver it is a plain PDO plus table().
         $container->set(PDO::class, static fn(ContainerInterface $c) =>
             new CachingPdo(
                 $pdoDsn,
@@ -530,10 +534,13 @@ class Dashboard
                 $pdoPass,
                 $pdoOpts,
                 $c->get(QueryCacheDriverInterface::class),
-                300,
+                $cacheTtl,
                 $tablePrefix,
             )
         );
+
+        // Kept for addons that ask for it; the same connection as PDO::class, not a second one.
+        $container->set('pdo.raw', static fn(ContainerInterface $c) => $c->get(PDO::class));
 
         $container->set(Auth::class, static function (ContainerInterface $c) use ($userFields, $requireActivation, $allowPasswordReset) {
             $pdo     = $c->get(PDO::class);
@@ -881,7 +888,7 @@ class Dashboard
         );
 
         $manager = new SchemaStateManager(
-            $container->get('pdo.raw'),
+            $container->get(PDO::class),
             $builder,
             new SchemaInspector(),
             $tablePrefix,
@@ -939,7 +946,8 @@ class Dashboard
      * Seeds are idempotent — each row is skipped when a matching record already
      * exists. Runs after schema sync so all target tables are guaranteed to exist.
      *
-     * Uses the raw PDO connection to avoid boot-time interactions with CachingPdo.
+     * Runs through the application connection, so inserted rows bump the cache
+     * versions of their tables like any other write.
      *
      * @param ContainerInterface   $container PSR-11 container.
      * @param array<string, mixed> $config    Application config.
@@ -954,7 +962,7 @@ class Dashboard
 
         $tablePrefix = (string) ($config['table_prefix'] ?? '');
 
-        (new SeedRunner($container->get('pdo.raw'), $tablePrefix))->run($seeds);
+        (new SeedRunner($container->get(PDO::class), $tablePrefix))->run($seeds);
     }
 
     /**

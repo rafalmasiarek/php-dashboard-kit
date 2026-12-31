@@ -1,6 +1,6 @@
 ## Requirements
 
-- PHP 8.2+
+- PHP 8.3+
 - MySQL 8 or SQLite
 - Composer
 

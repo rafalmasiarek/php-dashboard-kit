@@ -4,247 +4,362 @@ declare(strict_types=1);
 
 namespace rafalmasiarek\DashboardKit\Cache\Driver;
 
-use DateTimeInterface;
+use Closure;
 use PDO;
+use PDOException;
 use Psr\Clock\ClockInterface;
 use rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface;
 use rafalmasiarek\DashboardKit\Utils\SystemClock;
 
 /**
- * Database-backed tag-based query result cache stored in `_query_cache`.
+ * Database-backed cache driver storing entries in `_cache_entries` and table
+ * versions in `_cache_versions`.
  *
- * Uses a raw PDO connection (never CachingPdo) to avoid a circular dependency.
- * The backing table is created automatically on first use if absent. Each row
- * stores the serialized row set (payload), a JSON array of table tags, and an
- * expiry timestamp. Invalidation deletes all rows whose tags overlap with the
- * given set — no version counters, no stale-key accumulation.
+ * Must be given a connection of its own — never the application's CachingPdo
+ * nor any connection the application issues statements on — because its
+ * queries would otherwise change that connection's state (lastInsertId(),
+ * errorInfo()) between the application's statements. The connection may be
+ * passed lazily as a factory, so it is opened only on first cache use.
  *
- * MySQL and SQLite are both supported; the driver auto-detects the engine from
- * PDO::ATTR_DRIVER_NAME and adjusts its queries accordingly.
+ * Tables are created on demand: the first statement that fails because a table
+ * is missing creates both tables and is retried once, so a running system issues
+ * no DDL. Timestamps are Unix seconds from the injected clock, so expiry never
+ * depends on the database session's time zone. Payloads are PHP-serialized
+ * (binary-safe) and unserialized with allowed_classes disabled.
  *
- * @package rafalmasiarek\DashboardKit\Cache
+ * MySQL/MariaDB and SQLite are supported.
+ *
+ * @api
+ *
+ * @package rafalmasiarek\DashboardKit\Cache\Driver
  */
 final class PdoQueryCacheDriver implements QueryCacheDriverInterface
 {
     /**
-     * Detected PDO driver name ('mysql' or 'sqlite').
+     * Table holding cached result sets.
      *
      * @var string
      */
-    private string $driver;
+    private const ENTRIES = '_cache_entries';
 
     /**
-     * @param PDO                 $pdo   Raw database connection. Must not be a CachingPdo instance.
-     * @param ClockInterface|null $clock Clock for cached_at/expires_at metadata. Defaults to SystemClock.
+     * Table holding per-table version counters.
+     *
+     * @var string
+     */
+    private const VERSIONS = '_cache_versions';
+
+    /**
+     * Opened connection, or null until first use.
+     *
+     * @var PDO|null
+     */
+    private ?PDO $pdo = null;
+
+    /**
+     * Clock providing Unix timestamps.
+     *
+     * @var ClockInterface
+     */
+    private ClockInterface $clock;
+
+    /**
+     * @param PDO|Closure(): PDO  $connection Dedicated connection, or a factory opening it on first use.
+     * @param ClockInterface|null $clock      Clock for cached_at/expires_at. Defaults to SystemClock.
      */
     public function __construct(
-        private readonly PDO $pdo,
-        private readonly ?ClockInterface $clock = null,
+        private readonly PDO|Closure $connection,
+        ?ClockInterface $clock = null,
     ) {
-        $this->driver = (string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-        $this->ensureTable();
+        $this->clock = $clock ?? new SystemClock();
     }
 
     /**
-     * Retrieves cached rows by key if the entry exists and has not expired.
+     * Retrieves a non-expired entry.
      *
-     * @param  string          $key Cache key.
-     * @return array<mixed>|null Cached row set, or null on miss or expiry.
+     * @param string $key Cache key.
+     *
+     * @return array<mixed>|null
+     *
+     * @throws PDOException When the database cannot be queried.
      */
     public function get(string $key): ?array
     {
-        $nowExpr = $this->driver === 'mysql' ? 'NOW()' : "datetime('now')";
+        $now     = $this->now();
+        $payload = $this->run(static function (PDO $pdo) use ($key, $now): mixed {
+            $stmt = $pdo->prepare('SELECT payload FROM `' . self::ENTRIES . '` WHERE cache_key = ? AND expires_at > ?');
+            $stmt->execute([$key, $now]);
 
-        $stmt = $this->pdo->prepare(
-            "SELECT payload FROM `_query_cache` WHERE cache_key = ? AND expires_at > {$nowExpr} LIMIT 1"
-        );
-        $stmt->execute([$key]);
+            return $stmt->fetchColumn();
+        });
 
-        $payload = $stmt->fetchColumn();
-
-        if ($payload === false) {
+        if (!is_string($payload)) {
             return null;
         }
 
-        $decoded = json_decode((string) $payload, true);
+        $decoded = unserialize($payload, ['allowed_classes' => false]);
 
-        return is_array($decoded['rows'] ?? null) ? $decoded['rows'] : null;
+        return is_array($decoded) ? $decoded : null;
     }
 
     /**
-     * Stores a row set with associated tags and a time-to-live.
+     * Stores an entry, replacing any existing one.
      *
-     * The payload JSON embeds diagnostic metadata (version, timestamps, TTL,
-     * table list, row count, column names) alongside the rows for introspection.
-     * The tags column is stored separately as a JSON array for SQL-level filtering
-     * during invalidation.
+     * @param string       $key     Cache key.
+     * @param array<mixed> $payload Result set.
+     * @param int          $ttl     Time-to-live in seconds.
      *
-     * @param string       $key  Cache key.
-     * @param array<mixed> $rows Row set to cache.
-     * @param int          $ttl  Time-to-live in seconds.
-     * @param string       ...$tags Table names read by the cached query.
+     * @return void
+     *
+     * @throws PDOException When the database cannot be written.
      */
-    public function set(string $key, array $rows, int $ttl, string ...$tags): void
+    public function set(string $key, array $payload, int $ttl): void
     {
-        $now       = ($this->clock ?? new SystemClock())->now();
-        $expiresAt = $now->modify("+{$ttl} seconds");
+        $now = $this->now();
 
-        $payload = json_encode([
-            'rows' => $rows,
-            'meta' => [
-                'v'          => 1,
-                'cached_at'  => $now->format(DateTimeInterface::ATOM),
-                'expires_at' => $expiresAt->format(DateTimeInterface::ATOM),
-                'ttl'        => $ttl,
-                'tables'     => array_values($tags),
-                'row_count'  => count($rows),
-                'columns'    => is_array($rows[0] ?? null) ? array_keys($rows[0]) : [],
-            ],
-        ]);
+        $this->run(static function (PDO $pdo) use ($key, $payload, $ttl, $now): void {
+            $stmt = $pdo->prepare(
+                'REPLACE INTO `' . self::ENTRIES . '` (cache_key, payload, cached_at, expires_at) VALUES (?, ?, ?, ?)'
+            );
+            $stmt->bindValue(1, $key);
+            $stmt->bindValue(2, serialize($payload), PDO::PARAM_LOB);
+            $stmt->bindValue(3, $now, PDO::PARAM_INT);
+            $stmt->bindValue(4, $now + $ttl, PDO::PARAM_INT);
+            $stmt->execute();
+        });
+    }
 
-        $tagsJson        = json_encode(array_values($tags));
-        $expiresAtColumn = date('Y-m-d H:i:s', time() + $ttl);
-
-        if ($this->driver === 'mysql') {
-            $this->pdo->prepare(
-                'INSERT INTO `_query_cache` (cache_key, payload, tags, expires_at)
-                 VALUES (?, ?, ?, ?)
-                 ON DUPLICATE KEY UPDATE
-                     payload    = VALUES(payload),
-                     tags       = VALUES(tags),
-                     expires_at = VALUES(expires_at)'
-            )->execute([$key, $payload, $tagsJson, $expiresAtColumn]);
-        } else {
-            $this->pdo->prepare(
-                'INSERT INTO `_query_cache` (cache_key, payload, tags, expires_at)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(cache_key) DO UPDATE SET
-                     payload    = excluded.payload,
-                     tags       = excluded.tags,
-                     expires_at = excluded.expires_at'
-            )->execute([$key, $payload, $tagsJson, $expiresAtColumn]);
+    /**
+     * Returns the version of each table.
+     *
+     * @since 6.1.1
+     *
+     * @param string ...$tables Table names.
+     *
+     * @return array<string, int>
+     *
+     * @throws PDOException When the database cannot be queried.
+     */
+    public function versions(string ...$tables): array
+    {
+        if ($tables === []) {
+            return [];
         }
+
+        $stored = $this->run(static function (PDO $pdo) use ($tables): array {
+            $placeholders = implode(', ', array_fill(0, count($tables), '?'));
+            $stmt = $pdo->prepare(
+                'SELECT table_name, version FROM `' . self::VERSIONS . "` WHERE table_name IN ({$placeholders})"
+            );
+            $stmt->execute(array_values($tables));
+
+            return $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
+        });
+
+        $versions = [];
+        foreach ($tables as $table) {
+            $versions[$table] = (int) ($stored[$table] ?? 0);
+        }
+
+        return $versions;
     }
 
     /**
-     * Deletes all cache entries tagged with any of the given table names.
+     * Atomically increments the version of each table in a single statement.
      *
-     * No-op when called with no tags, preventing accidental full-table deletes.
+     * @since 6.1.1
      *
-     * @param string ...$tags Table names to invalidate.
+     * @param string ...$tables Table names.
+     *
+     * @return void
+     *
+     * @throws PDOException When the database cannot be written.
      */
-    public function invalidate(string ...$tags): void
+    public function bump(string ...$tables): void
     {
-        if ($tags === []) {
+        $tables = array_values(array_unique($tables));
+        if ($tables === []) {
             return;
         }
 
-        if ($this->driver === 'mysql') {
-            $this->pdo->prepare(
-                'DELETE FROM `_query_cache` WHERE JSON_OVERLAPS(tags, ?)'
-            )->execute([json_encode(array_values($tags))]);
-        } else {
-            $placeholders = implode(',', array_fill(0, count($tags), '?'));
-            $this->pdo->prepare(
-                "DELETE FROM `_query_cache` WHERE EXISTS (
-                    SELECT 1 FROM json_each(tags) WHERE value IN ({$placeholders})
-                )"
-            )->execute(array_values($tags));
-        }
+        $now = $this->now();
+
+        $this->run(function (PDO $pdo) use ($tables, $now): void {
+            $rows   = implode(', ', array_fill(0, count($tables), '(?, 1, ?)'));
+            $upsert = $this->isMysql($pdo)
+                ? 'ON DUPLICATE KEY UPDATE version = version + 1, updated_at = VALUES(updated_at)'
+                : 'ON CONFLICT(table_name) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at';
+
+            $params = [];
+            foreach ($tables as $table) {
+                $params[] = $table;
+                $params[] = $now;
+            }
+
+            $pdo->prepare(
+                'INSERT INTO `' . self::VERSIONS . "` (table_name, version, updated_at) VALUES {$rows} {$upsert}"
+            )->execute($params);
+        });
     }
 
     /**
-     * Removes all entries from the cache table unconditionally.
+     * Removes every entry; versions are kept.
+     *
+     * @return void
+     *
+     * @throws PDOException When the database cannot be written.
      */
     public function flush(): void
     {
-        $this->pdo->exec('DELETE FROM `_query_cache`');
+        $this->run(static fn(PDO $pdo): int|false => $pdo->exec('DELETE FROM `' . self::ENTRIES . '`'));
     }
 
     /**
-     * Deletes expired cache entries and returns the number of rows removed.
+     * Removes expired entries.
      *
-     * Wire this into any scheduled task (e.g. daily cron via dashboard-kit-scheduler)
-     * to prevent unbounded table growth from naturally expiring entries that were
-     * never explicitly invalidated.
+     * @since 6.1.1
      *
-     * @return int Number of deleted rows.
+     * @return int Number of entries removed.
+     *
+     * @throws PDOException When the database cannot be written.
      */
     public function prune(): int
     {
-        $nowExpr = $this->driver === 'mysql' ? 'NOW()' : "datetime('now')";
+        $now = $this->now();
 
-        $stmt = $this->pdo->prepare(
-            "DELETE FROM `_query_cache` WHERE expires_at < {$nowExpr}"
-        );
-        $stmt->execute();
+        return $this->run(static function (PDO $pdo) use ($now): int {
+            $stmt = $pdo->prepare('DELETE FROM `' . self::ENTRIES . '` WHERE expires_at <= ?');
+            $stmt->execute([$now]);
 
-        return $stmt->rowCount();
+            return $stmt->rowCount();
+        });
     }
 
     /**
-     * Creates or migrates the `_query_cache` table.
+     * Runs an operation, creating the tables and retrying once when one is missing.
      *
-     * If the table is absent, it is created with the current schema. If the table
-     * exists but is missing the `tags` column (schema from the pre-tag-based version),
-     * it is dropped and recreated. Cache data is ephemeral, so the drop is safe.
+     * @template T
+     *
+     * @param Closure(PDO): T $operation Operation to run.
+     *
+     * @return T
+     *
+     * @throws PDOException When the operation fails for another reason, or fails again after creating the tables.
      */
-    private function ensureTable(): void
+    private function run(Closure $operation): mixed
     {
-        if ($this->driver === 'mysql') {
-            $this->pdo->exec(
-                "CREATE TABLE IF NOT EXISTS `_query_cache` (
-                    `cache_key`  VARCHAR(32)  NOT NULL,
-                    `payload`    LONGTEXT     NOT NULL,
-                    `tags`       JSON         NOT NULL,
-                    `expires_at` DATETIME     NOT NULL,
-                    PRIMARY KEY (`cache_key`),
-                    INDEX `idx_expires_at` (`expires_at`)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-            );
+        $pdo = $this->connection();
 
-            $hasTagsColumn = (int) $this->pdo->query(
-                "SELECT COUNT(*) FROM information_schema.COLUMNS
-                 WHERE TABLE_SCHEMA = DATABASE()
-                   AND TABLE_NAME   = '_query_cache'
-                   AND COLUMN_NAME  = 'tags'"
-            )->fetchColumn() > 0;
-
-            if (!$hasTagsColumn) {
-                $this->pdo->exec('DROP TABLE `_query_cache`');
-                $this->pdo->exec(
-                    "CREATE TABLE `_query_cache` (
-                        `cache_key`  VARCHAR(32)  NOT NULL,
-                        `payload`    LONGTEXT     NOT NULL,
-                        `tags`       JSON         NOT NULL,
-                        `expires_at` DATETIME     NOT NULL,
-                        PRIMARY KEY (`cache_key`),
-                        INDEX `idx_expires_at` (`expires_at`)
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-                );
-            }
-        } else {
-            $this->pdo->exec(
-                "CREATE TABLE IF NOT EXISTS `_query_cache` (
-                    `cache_key`  TEXT NOT NULL PRIMARY KEY,
-                    `payload`    TEXT NOT NULL,
-                    `tags`       TEXT NOT NULL,
-                    `expires_at` TEXT NOT NULL
-                )"
-            );
-
-            $columns = $this->pdo->query("PRAGMA table_info(`_query_cache`)")->fetchAll(PDO::FETCH_COLUMN, 1);
-            if (!in_array('tags', $columns, true)) {
-                $this->pdo->exec('DROP TABLE `_query_cache`');
-                $this->pdo->exec(
-                    "CREATE TABLE `_query_cache` (
-                        `cache_key`  TEXT NOT NULL PRIMARY KEY,
-                        `payload`    TEXT NOT NULL,
-                        `tags`       TEXT NOT NULL,
-                        `expires_at` TEXT NOT NULL
-                    )"
-                );
+        try {
+            return $operation($pdo);
+        } catch (PDOException $e) {
+            if (!$this->isMissingTable($e)) {
+                throw $e;
             }
         }
+
+        $this->createTables($pdo);
+
+        return $operation($pdo);
+    }
+
+    /**
+     * Returns the dedicated connection, opening it on first use.
+     *
+     * @return PDO
+     */
+    private function connection(): PDO
+    {
+        if ($this->pdo === null) {
+            $pdo = $this->connection instanceof Closure ? ($this->connection)() : $this->connection;
+            $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            $this->pdo = $pdo;
+        }
+
+        return $this->pdo;
+    }
+
+    /**
+     * Returns true when the exception reports a missing table.
+     *
+     * @param PDOException $e Exception thrown by an operation.
+     *
+     * @return bool
+     */
+    private function isMissingTable(PDOException $e): bool
+    {
+        return $e->getCode() === '42S02' || str_contains($e->getMessage(), 'no such table');
+    }
+
+    /**
+     * Returns true for a MySQL or MariaDB connection.
+     *
+     * @param PDO $pdo Connection.
+     *
+     * @return bool
+     */
+    private function isMysql(PDO $pdo): bool
+    {
+        return $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+    }
+
+    /**
+     * Creates both cache tables when absent.
+     *
+     * @param PDO $pdo Connection.
+     *
+     * @return void
+     */
+    private function createTables(PDO $pdo): void
+    {
+        if ($this->isMysql($pdo)) {
+            $pdo->exec(
+                'CREATE TABLE IF NOT EXISTS `' . self::ENTRIES . '` (
+                    `cache_key`  CHAR(32)        NOT NULL,
+                    `payload`    LONGBLOB        NOT NULL,
+                    `cached_at`  BIGINT UNSIGNED NOT NULL,
+                    `expires_at` BIGINT UNSIGNED NOT NULL,
+                    PRIMARY KEY (`cache_key`),
+                    INDEX `idx_cache_entries_expires_at` (`expires_at`)
+                ) ENGINE=InnoDB'
+            );
+            $pdo->exec(
+                'CREATE TABLE IF NOT EXISTS `' . self::VERSIONS . '` (
+                    `table_name` VARCHAR(191)    NOT NULL,
+                    `version`    BIGINT UNSIGNED NOT NULL,
+                    `updated_at` BIGINT UNSIGNED NOT NULL,
+                    PRIMARY KEY (`table_name`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+            );
+
+            return;
+        }
+
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS `' . self::ENTRIES . '` (
+                `cache_key`  TEXT    NOT NULL PRIMARY KEY,
+                `payload`    BLOB    NOT NULL,
+                `cached_at`  INTEGER NOT NULL,
+                `expires_at` INTEGER NOT NULL
+            )'
+        );
+        $pdo->exec('CREATE INDEX IF NOT EXISTS `idx_cache_entries_expires_at` ON `' . self::ENTRIES . '` (`expires_at`)');
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS `' . self::VERSIONS . '` (
+                `table_name` TEXT    NOT NULL PRIMARY KEY,
+                `version`    INTEGER NOT NULL,
+                `updated_at` INTEGER NOT NULL
+            )'
+        );
+    }
+
+    /**
+     * Returns the current Unix time from the clock.
+     *
+     * @return int
+     */
+    private function now(): int
+    {
+        return $this->clock->now()->getTimestamp();
     }
 }

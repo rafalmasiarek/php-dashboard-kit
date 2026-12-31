@@ -45,7 +45,7 @@ Dashboard::create($app, $container, [
 
 ### Table prefix
 
-Add `table_prefix` to the config to namespace all managed tables. System tables (`_schema_state`, `_table_version`, `_query_cache`) are never prefixed.
+Add `table_prefix` to the config to namespace all managed tables. System tables (`_schema_state`, and the PDO cache driver's `_cache_entries` / `_cache_versions`) are never prefixed.
 
 ```php
 Dashboard::create($app, $container, [
@@ -95,16 +95,66 @@ Declare default rows under the `seed` key (top-level config or per-module). Each
 
 ## Query cache
 
-All SELECT queries issued through `PDO::class` from the container are transparently cached — no code changes required in handlers. The cache is version-keyed: any write to a table automatically makes all cached SELECT results for that table unreachable without explicit invalidation.
+`PDO::class` in the container is a `CachingPdo`: one connection per request that can transparently cache SELECT results. **The cache is off by default** — with the `null` driver `CachingPdo` behaves as plain PDO (plain `PDOStatement`s, no SQL parsing, no result buffering) plus the `table()` helper.
 
-Cache behaviour by statement type:
+### Enabling it
 
-| Type | Behaviour |
+```php
+'query_cache' => [
+    'driver' => 'pdo',   // 'null' (default) | 'pdo' | driver class name | fn(ContainerInterface $c): QueryCacheDriverInterface
+    'ttl'    => 300,     // seconds
+],
+```
+
+| `driver` | Storage |
 |---|---|
-| SELECT | Checks cache before executing; stores `fetchAll()` result on miss |
-| INSERT / UPDATE / DELETE / REPLACE | Executes normally; bumps version counter for affected tables |
-| System tables (`_query_cache`, `_table_version`, `_schema_state`) | Always bypass cache |
+| `'null'` | None — caching disabled |
+| `'pdo'` | `PdoQueryCacheDriver`: tables `_cache_entries` and `_cache_versions`, created on first use, on a **dedicated connection** opened only when the cache is first used |
+| class name | Any `QueryCacheDriverInterface` implementation, resolved from the container |
+| Closure | Factory receiving the container |
 
-Only `fetchAll()` results are cached. `fetch()` and `fetchColumn()` always hit the database.
+An invalid value fails fast in `Dashboard::create()` with an `InvalidArgumentException`.
 
-Default TTL is 300 seconds. The cache is stored in the `_query_cache` table and never goes stale: a write to table `T` makes all cached SELECT keys that referenced `T` unreachable — they can never be served after the write.
+### How invalidation works
+
+Every write bumps a per-table version counter; every cached SELECT's key includes the versions of all tables it reads, read *before* the query runs. A write therefore rotates the key of every query on that table, and a result computed before a write can never be served after it — even when the read and the write race. Superseded entries are never read again and expire after the TTL.
+
+| Statement | Behaviour |
+|---|---|
+| Plain SELECT over application tables | Served from cache, or executed and stored on a miss |
+| INSERT / UPDATE / DELETE / REPLACE | Executed, then the written tables' versions are bumped |
+| ALTER / DROP / TRUNCATE / RENAME | Executed, then the changed tables' versions are bumped |
+| CREATE TABLE / CREATE INDEX | Executed; no bump (idempotent `IF NOT EXISTS` runs on every boot) |
+| SELECT with `NOW()`, `CURRENT_TIMESTAMP`, `RAND()`, `UUID()`, `datetime('now')`, … | Never cached |
+| `FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `SELECT … INTO` | Never cached |
+| `SHOW`, `DESCRIBE`, `EXPLAIN`, `PRAGMA`, `information_schema`, SQLite catalog | Never cached |
+| Inside a transaction | Reads bypass the cache; bumps are deferred to `commit()`, dropped on `rollBack()` |
+
+`exec()`, `query()` and `prepare()`/`execute()` all go through the same rules, and schema-qualified names (`app.users`, `` `app`.`users` ``) are recognised.
+
+A cache hit behaves exactly like an executed statement: `fetch()`, `fetchAll()`, `fetchColumn()`, `fetchObject()`, `foreach`, `rowCount()` and `columnCount()` in the `ASSOC`, `NUM`, `BOTH`, `OBJ`, `COLUMN` and `KEY_PAIR` modes (and `FETCH_DEFAULT` resolving to one of them). Other modes such as `FETCH_CLASS` or `FETCH_GROUP` transparently run the real query and continue from the same row.
+
+If the cache store is unavailable, queries fall back to the database instead of failing; a write whose version bump fails still succeeds.
+
+### Writing a driver
+
+Implement `QueryCacheDriverInterface` (`get`, `set`, `versions`, `bump`, `flush`, `prune`). A driver must:
+
+- increment versions atomically, and never let them decrease (not even on `flush()`);
+- share state between web and CLI processes — otherwise a write from a cron job will not invalidate entries cached by PHP-FPM;
+- never run statements on the application connection: its own queries would change connection state such as `lastInsertId()` between the application's statements.
+
+### Pruning
+
+Expired entries are not removed automatically. Call `prune()` periodically, e.g. from a scheduled task:
+
+```php
+$container->get(\rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface::class)->prune();
+```
+
+### Upgrading from 6.x
+
+- The cache is now disabled unless `query_cache.driver` is set; set `'driver' => 'pdo'` to keep database-backed caching.
+- `pdo.raw` is an alias of `PDO::class` rather than a second connection.
+- The old `_query_cache` and `_table_version` tables are no longer used or created and can be dropped.
+- Custom drivers must implement the new `QueryCacheDriverInterface` (`versions()`, `bump()`, `prune()`; `set()` takes no tags; `invalidate()` is gone).
