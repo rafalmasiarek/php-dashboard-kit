@@ -21,6 +21,8 @@ use Throwable;
  * - Falls back to plain text when no HTML renderer is provided or it returns null.
  * - Redacts common secret patterns (tokens, passwords, API keys) from messages and traces.
  * - Shortens absolute file paths when displayErrorDetails is false (production).
+ * - Logs every handled error with LOG_ORIGIN_KEY => LOG_ORIGIN_UNCAUGHT and the
+ *   HTTP status in context, so a log handler can mark it as unhandled.
  *
  * JSON envelope shape (always present, mirrors JsonHandler for consistency):
  *   { "status": "error", "code": <int>, "message": <string>, "data": {}, "errors": [] }
@@ -29,6 +31,24 @@ use Throwable;
  */
 final class SafeErrorHandler
 {
+    /**
+     * Log context key carrying where a logged error originated.
+     *
+     * @since 7.0.0
+     *
+     * @var string
+     */
+    public const LOG_ORIGIN_KEY = 'error.origin';
+
+    /**
+     * LOG_ORIGIN_KEY value for an exception no route or middleware handled.
+     *
+     * @since 7.0.0
+     *
+     * @var string
+     */
+    public const LOG_ORIGIN_UNCAUGHT = 'http.uncaught';
+
     /**
      * PSR-7 response factory.
      *
@@ -104,8 +124,13 @@ final class SafeErrorHandler
         $message      = $status === 404 ? 'Not found.' : $this->safeMessage($exception->getMessage(), $shortenPaths);
 
         if ($logErrors && $this->logger !== null) {
-            $logLevel   = $status >= 500 ? 'error' : 'warning';
-            $context    = $logErrorDetails ? ['exception' => $exception] : [];
+            $logLevel = $status >= 500 ? 'error' : 'warning';
+            // Tags the entry so log handlers (e.g. an error tracker) can tell an exception
+            // that escaped every route from one the application logged after handling it.
+            $context = [self::LOG_ORIGIN_KEY => self::LOG_ORIGIN_UNCAUGHT, 'http.status' => $status];
+            if ($logErrorDetails) {
+                $context['exception'] = $exception;
+            }
             $logMessage = SecretRegistry::redactValues($this->safeMessage($exception->getMessage(), false));
             $this->logger->$logLevel($logMessage, $context);
         }

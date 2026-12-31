@@ -8,6 +8,7 @@
   ```
 - Browsers receive a Twig error template (`errors/{code}.twig`, `errors/5xx.twig`, `errors/error.twig`)
 - Secrets (tokens, passwords, API keys) are redacted from all error output
+- Every handled error is logged to `logger.error` (`error` for 5xx, `warning` for 4xx) with `error.origin => 'http.uncaught'` (`SafeErrorHandler::LOG_ORIGIN_KEY` / `LOG_ORIGIN_UNCAUGHT`), `http.status` and the `exception`, so a log handler such as an error tracker can report it as unhandled — as opposed to errors the application logs itself after handling them
 
 ## Logging
 
