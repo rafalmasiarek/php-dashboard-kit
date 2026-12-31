@@ -31,6 +31,13 @@ final class RecordingQueryCacheDriver implements QueryCacheDriverInterface
     public array $stored = [];
 
     /**
+     * Number of get() calls that returned an entry.
+     *
+     * @var int
+     */
+    public int $hits = 0;
+
+    /**
      * Creates the driver with an empty in-memory store.
      *
      * @since 6.1.1
@@ -41,7 +48,7 @@ final class RecordingQueryCacheDriver implements QueryCacheDriverInterface
     }
 
     /**
-     * Retrieves cached rows from the in-memory store.
+     * Retrieves cached rows from the in-memory store and counts hits.
      *
      * @since 6.1.1
      *
@@ -51,7 +58,12 @@ final class RecordingQueryCacheDriver implements QueryCacheDriverInterface
      */
     public function get(string $key): ?array
     {
-        return $this->inner->get($key);
+        $entry = $this->inner->get($key);
+        if ($entry !== null) {
+            $this->hits++;
+        }
+
+        return $entry;
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace rafalmasiarek\DashboardKit\Cache;
 
 use PDO;
+use PDOStatement;
 
 /**
  * PDO subclass that caches SELECT query results with tag-based invalidation.
@@ -40,6 +41,13 @@ class CachingPdo extends PDO
     private TransactionState $txState;
 
     /**
+     * Fetch attributes shared with statements so cached results are shaped like live ones.
+     *
+     * @var FetchSettings
+     */
+    private FetchSettings $fetchSettings;
+
+    /**
      * @param string                    $dsn        PDO DSN string.
      * @param string                    $username   Database user.
      * @param string                    $password   Database password.
@@ -59,13 +67,68 @@ class CachingPdo extends PDO
     ) {
         parent::__construct($dsn, $username, $password, $options);
 
-        $this->extractor = new SqlTableExtractor();
-        $this->txState   = new TransactionState();
+        $this->extractor     = new SqlTableExtractor();
+        $this->txState       = new TransactionState();
+        $this->fetchSettings = new FetchSettings();
+
+        foreach ($options as $attribute => $value) {
+            $this->fetchSettings->apply((int) $attribute, $value);
+        }
 
         $this->setAttribute(PDO::ATTR_STATEMENT_CLASS, [
             CachingStatement::class,
-            [$this->driver, $this->defaultTtl, $this->extractor, $this->txState],
+            [$this->driver, $this->defaultTtl, $this->extractor, $this->txState, $this->fetchSettings],
         ]);
+    }
+
+    /**
+     * Sets a connection attribute, keeping fetch settings shared with statements in sync.
+     *
+     * @since 6.1.1
+     *
+     * @param int   $attribute PDO::ATTR_* constant.
+     * @param mixed $value     Attribute value.
+     *
+     * @return bool
+     */
+    public function setAttribute(int $attribute, mixed $value): bool
+    {
+        $result = parent::setAttribute($attribute, $value);
+        if ($result) {
+            $this->fetchSettings->apply($attribute, $value);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Prepares and executes a statement through the cache layer.
+     *
+     * Native PDO::query() executes internally, bypassing CachingStatement::execute(),
+     * so it neither used the cache nor invalidated it on writes.
+     *
+     * @since 6.1.1
+     *
+     * @param string $query            SQL to run.
+     * @param int|null $fetchMode      Optional PDO::FETCH_* mode for the returned statement.
+     * @param mixed  ...$fetchModeArgs Fetch mode arguments.
+     *
+     * @return PDOStatement|false Executed statement, or false on failure in silent error mode.
+     *
+     * @throws \PDOException When preparing or executing fails and the connection uses ERRMODE_EXCEPTION.
+     */
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
+    {
+        $stmt = $this->prepare($query);
+        if ($stmt === false) {
+            return false;
+        }
+
+        if ($fetchMode !== null) {
+            $stmt->setFetchMode($fetchMode, ...$fetchModeArgs);
+        }
+
+        return $stmt->execute() ? $stmt : false;
     }
 
     /**
