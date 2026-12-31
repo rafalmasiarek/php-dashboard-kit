@@ -1,5 +1,20 @@
 # Changelog
 
+## [6.1.1](https://github.com/rafalmasiarek/php-dashboard-kit/compare/v6.1.0...v6.1.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* rename includes to footer_includes in README.yml ([#85](https://github.com/rafalmasiarek/php-dashboard-kit/issues/85)) ([13aadb5](https://github.com/rafalmasiarek/php-dashboard-kit/commit/13aadb59b5e97deda29dc5e95bc01b125cb24e7d))
+
+
+### Miscellaneous Chores
+
+* **deps:** bump actions/checkout from 4 to 7 ([5e485c7](https://github.com/rafalmasiarek/php-dashboard-kit/commit/5e485c7d968ea6e2333ca74ed0035660e7035c34))
+* **deps:** bump actions/checkout from 4 to 7 ([3c6f3c4](https://github.com/rafalmasiarek/php-dashboard-kit/commit/3c6f3c4071791fb2b27e9b73ecfedeb1edf52c99))
+* **deps:** bump stefanzweifel/git-auto-commit-action from 5 to 7 ([10fb723](https://github.com/rafalmasiarek/php-dashboard-kit/commit/10fb72374a836ed6a1d2cf75c5adc1030ccd5781))
+* **deps:** bump stefanzweifel/git-auto-commit-action from 5 to 7 ([e45e19a](https://github.com/rafalmasiarek/php-dashboard-kit/commit/e45e19a6ceff69b0245fc61d95d6348793a20ca7))
+
 ## [6.1.0](https://github.com/rafalmasiarek/php-dashboard-kit/compare/v6.0.0...v6.1.0) (2026-11-02)
 
 
