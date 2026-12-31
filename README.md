@@ -364,6 +364,7 @@ $dashboard->on('register_failed', function (string $email, string $errorMessage,
   ```
 - Browsers receive a Twig error template (`errors/{code}.twig`, `errors/5xx.twig`, `errors/error.twig`)
 - Secrets (tokens, passwords, API keys) are redacted from all error output
+- Every handled error is logged to `logger.error` (`error` for 5xx, `warning` for 4xx) with `error.origin => 'http.uncaught'` (`SafeErrorHandler::LOG_ORIGIN_KEY` / `LOG_ORIGIN_UNCAUGHT`), `http.status` and the `exception`, so a log handler such as an error tracker can report it as unhandled — as opposed to errors the application logs itself after handling them
 
 ## Logging
 
@@ -4579,11 +4580,11 @@ Handles the request and logs one access entry after the response is produced.
 
 ## `SafeErrorHandler`
 
-*final class* — `rafalmasiarek\DashboardKit\Http\SafeErrorHandler` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L30)
+*final class* — `rafalmasiarek\DashboardKit\Http\SafeErrorHandler` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L32)
 
 Slim 4 default error handler with content negotiation and secret redaction.
 
-- Returns a JSON envelope for API/CLI/AJAX requests (Accept: application/json, Content-Type: application/json, X-Requested-With: XMLHttpRequest, ?format=json, or CLI SAPI). - Delegates HTML rendering to an optional callable for browser requests. - Falls back to plain text when no HTML renderer is provided or it returns null. - Redacts common secret patterns (tokens, passwords, API keys) from messages and traces. - Shortens absolute file paths when displayErrorDetails is false (production).
+- Returns a JSON envelope for API/CLI/AJAX requests (Accept: application/json, Content-Type: application/json, X-Requested-With: XMLHttpRequest, ?format=json, or CLI SAPI). - Delegates HTML rendering to an optional callable for browser requests. - Falls back to plain text when no HTML renderer is provided or it returns null. - Redacts common secret patterns (tokens, passwords, API keys) from messages and traces. - Shortens absolute file paths when displayErrorDetails is false (production). - Logs every handled error with LOG_ORIGIN_KEY => LOG_ORIGIN_UNCAUGHT and the HTTP status in context, so a log handler can mark it as unhandled.
 
 JSON envelope shape (always present, mirrors JsonHandler for consistency): { "status": "error", "code": <int>, "message": <string>, "data": {}, "errors": [] }
 
@@ -4612,7 +4613,7 @@ JSON envelope shape (always present, mirrors JsonHandler for consistency): { "st
 
 #### `SafeErrorHandler __construct()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L73)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L93)
 
 ```php
 public function __construct(ResponseFactoryInterface $responseFactory, ?LoggerInterface $logger, ?callable $htmlRenderer, ?object $whoops)
@@ -4632,7 +4633,7 @@ public function __construct(ResponseFactoryInterface $responseFactory, ?LoggerIn
 
 #### `SafeErrorHandler __invoke()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L95)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L115)
 
 ```php
 public function __invoke(ServerRequestInterface $request, Throwable $exception, bool $displayErrorDetails, bool $logErrors, bool $logErrorDetails): ResponseInterface
@@ -4657,7 +4658,7 @@ Invokable Slim default error handler.
 
 #### `SafeErrorHandler statusFromException()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L165)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L190)
 
 ```php
 private function statusFromException(Throwable $e): int
@@ -4678,7 +4679,7 @@ Map an exception to an HTTP status code.
 
 #### `SafeErrorHandler wantsJson()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L180)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L205)
 
 ```php
 private function wantsJson(ServerRequestInterface $request): bool
@@ -4699,7 +4700,7 @@ Heuristics: return true when the client expects a JSON response.
 
 #### `SafeErrorHandler wantsHtml()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L204)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L229)
 
 ```php
 private function wantsHtml(ServerRequestInterface $request): bool
@@ -4720,7 +4721,7 @@ Heuristics: return true when the client expects an HTML response.
 
 #### `SafeErrorHandler safeTrace()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L220)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L245)
 
 ```php
 private function safeTrace(Throwable $e, bool $shortenPaths): array
@@ -4742,7 +4743,7 @@ Build a redacted stack trace; optionally shorten absolute paths.
 
 #### `SafeErrorHandler safeMessage()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L242)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L267)
 
 ```php
 private function safeMessage(string $msg, bool $shortenPaths): string
@@ -4766,7 +4767,7 @@ Covers: ENV-style KEY=VALUE pairs, common query/body param names (token, passwor
 
 #### `SafeErrorHandler shortenPath()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L279)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Http/SafeErrorHandler.php#L304)
 
 ```php
 private function shortenPath(string $s): string
