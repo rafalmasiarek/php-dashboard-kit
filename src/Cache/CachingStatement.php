@@ -16,8 +16,11 @@ use PDOStatement;
  * Behaviour per statement type:
  *   SELECT  — checks the driver before executing; on miss, executes and caches
  *             the fetchAll() result keyed by sql + params (no version embedding).
- *   WRITE   — executes normally, then invalidates all cache entries tagged with
- *             the affected table names.
+ *   WRITE   — INSERT/UPDATE/DELETE/REPLACE and DDL; executes normally, then
+ *             invalidates all cache entries tagged with the affected table names.
+ *   UNCACHEABLE — reads that are not a plain SELECT over application data (no
+ *             tables, volatile functions, locking reads, catalog tables) pass
+ *             through to PDO unchanged.
  *   SYSTEM  — queries touching _query_cache or _schema_state are always passed
  *             through to PDO unchanged (no caching, no invalidation).
  *   TRANSACTION-ACTIVE — bypasses cache entirely; write table names are appended to
@@ -138,8 +141,8 @@ final class CachingStatement extends PDOStatement
             return $result;
         }
 
-        // SELECT without detectable tables: skip cache, execute normally.
-        if ($info['tables'] === []) {
+        // Not a plain SELECT over application data (no tables, volatile, locking, catalog): never cache.
+        if (!$info['cacheable']) {
             return parent::execute($params);
         }
 

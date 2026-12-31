@@ -334,6 +334,94 @@ final class CachingPdoTest extends TestCase
     }
 
     /**
+     * Asserts DDL issued through exec() invalidates cached reads of the altered table.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testDdlInvalidatesAlteredTable(): void
+    {
+        self::assertSame([['id' => 1, 'name' => 'ann']], $this->select('SELECT * FROM users WHERE id = ?', [1]));
+
+        $this->pdo->exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
+
+        self::assertSame(
+            [['id' => 1, 'name' => 'ann', 'role' => 'member']],
+            $this->select('SELECT * FROM users WHERE id = ?', [1]),
+        );
+    }
+
+    /**
+     * Asserts dropping and recreating a table does not resurrect cached rows.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testDropTableInvalidatesTable(): void
+    {
+        $this->userNames();
+
+        $this->pdo->exec('DROP TABLE users');
+        $this->pdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+
+        self::assertSame([], $this->userNames());
+    }
+
+    /**
+     * Asserts idempotent CREATE TABLE IF NOT EXISTS on an existing table keeps its cached reads.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testCreateTableIfNotExistsKeepsEntries(): void
+    {
+        $this->userNames();
+        $this->backdoor->exec("UPDATE users SET name = 'changed' WHERE id = 1");
+
+        $this->pdo->exec('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+
+        self::assertSame(['ann', 'bob'], $this->userNames());
+    }
+
+    /**
+     * Asserts a write to a schema-qualified table invalidates reads of the bare name.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testSchemaQualifiedWriteInvalidatesTable(): void
+    {
+        $this->userNames();
+
+        $this->pdo->prepare('UPDATE main.users SET name = ? WHERE id = 1')->execute(['ada']);
+
+        self::assertSame(['ada', 'bob'], $this->userNames());
+    }
+
+    /**
+     * Asserts a time-dependent SELECT is never cached.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testTimeDependentSelectIsNotCached(): void
+    {
+        $driver = new RecordingQueryCacheDriver();
+        $pdo    = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+
+        $stmt = $pdo->prepare("SELECT name FROM users WHERE ? < datetime('now') ORDER BY id");
+        $stmt->execute(['2000-01-01']);
+
+        self::assertSame(['ann', 'bob'], $stmt->fetchAll(PDO::FETCH_COLUMN));
+        self::assertSame([], $driver->stored);
+    }
+
+    /**
      * Asserts table() applies the configured prefix.
      *
      * @since 6.1.1

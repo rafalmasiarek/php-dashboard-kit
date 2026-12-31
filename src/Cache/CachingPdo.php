@@ -88,8 +88,8 @@ class CachingPdo extends PDO
     /**
      * Executes a raw SQL statement and invalidates cache entries for write statements.
      *
-     * DDL statements (CREATE, ALTER, DROP) are executed unchanged; they are not
-     * detected as writes and do not trigger invalidation.
+     * DDL statements that change existing tables (ALTER, DROP, TRUNCATE, RENAME)
+     * invalidate them like data writes; CREATE never invalidates.
      *
      * When a transaction is active, dirty table names are accumulated in
      * TransactionState rather than invalidated immediately; CachingPdo::commit()
