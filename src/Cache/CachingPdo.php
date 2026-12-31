@@ -6,6 +6,7 @@ namespace rafalmasiarek\DashboardKit\Cache;
 
 use PDO;
 use PDOStatement;
+use rafalmasiarek\DashboardKit\Cache\Driver\NullQueryCacheDriver;
 
 /**
  * PDO subclass that caches SELECT query results with version-based invalidation.
@@ -46,6 +47,13 @@ class CachingPdo extends PDO
     private FetchSettings $fetchSettings;
 
     /**
+     * False when the attached driver is NullQueryCacheDriver.
+     *
+     * @var bool
+     */
+    private bool $cachingEnabled;
+
+    /**
      * @param string                    $dsn        PDO DSN string.
      * @param string                    $username   Database user.
      * @param string                    $password   Database password.
@@ -73,10 +81,27 @@ class CachingPdo extends PDO
             $this->fetchSettings->apply((int) $attribute, $value);
         }
 
-        $this->setAttribute(PDO::ATTR_STATEMENT_CLASS, [
-            CachingStatement::class,
-            [$this->driver, $this->defaultTtl, $this->extractor, $this->txState, $this->fetchSettings],
-        ]);
+        // With caching disabled, statements stay plain PDOStatements: no SQL parsing, no result buffering.
+        $this->cachingEnabled = !$driver instanceof NullQueryCacheDriver;
+
+        if ($this->cachingEnabled) {
+            $this->setAttribute(PDO::ATTR_STATEMENT_CLASS, [
+                CachingStatement::class,
+                [$this->driver, $this->defaultTtl, $this->extractor, $this->txState, $this->fetchSettings],
+            ]);
+        }
+    }
+
+    /**
+     * Returns true when a storing cache driver is attached.
+     *
+     * @since 6.1.1
+     *
+     * @return bool False for NullQueryCacheDriver, where this connection behaves as plain PDO.
+     */
+    public function isCachingEnabled(): bool
+    {
+        return $this->cachingEnabled;
     }
 
     /**
@@ -117,6 +142,10 @@ class CachingPdo extends PDO
      */
     public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
     {
+        if (!$this->cachingEnabled) {
+            return $fetchMode === null ? parent::query($query) : parent::query($query, $fetchMode, ...$fetchModeArgs);
+        }
+
         $stmt = $this->prepare($query);
         if ($stmt === false) {
             return false;
@@ -163,7 +192,7 @@ class CachingPdo extends PDO
     {
         $result = parent::exec($statement);
 
-        if ($result !== false) {
+        if ($result !== false && $this->cachingEnabled) {
             $info = $this->extractor->extract($statement);
             if ($info['is_write'] && $info['tables'] !== []) {
                 if ($this->txState->active) {
