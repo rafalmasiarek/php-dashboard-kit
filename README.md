@@ -52,7 +52,7 @@ See [LICENSE](LICENSE) for full details.
 
 ## Requirements
 
-- PHP 8.2+
+- PHP 8.3+
 - MySQL 8 or SQLite
 - Composer
 
@@ -159,7 +159,7 @@ Dashboard::create($app, $container, [
 
 ### Table prefix
 
-Add `table_prefix` to the config to namespace all managed tables. System tables (`_schema_state`, `_table_version`, `_query_cache`) are never prefixed.
+Add `table_prefix` to the config to namespace all managed tables. System tables (`_schema_state`, and the PDO cache driver's `_cache_entries` / `_cache_versions`) are never prefixed.
 
 ```php
 Dashboard::create($app, $container, [
@@ -209,19 +209,69 @@ Declare default rows under the `seed` key (top-level config or per-module). Each
 
 ## Query cache
 
-All SELECT queries issued through `PDO::class` from the container are transparently cached — no code changes required in handlers. The cache is version-keyed: any write to a table automatically makes all cached SELECT results for that table unreachable without explicit invalidation.
+`PDO::class` in the container is a `CachingPdo`: one connection per request that can transparently cache SELECT results. **The cache is off by default** — with the `null` driver `CachingPdo` behaves as plain PDO (plain `PDOStatement`s, no SQL parsing, no result buffering) plus the `table()` helper.
 
-Cache behaviour by statement type:
+### Enabling it
 
-| Type | Behaviour |
+```php
+'query_cache' => [
+    'driver' => 'pdo',   // 'null' (default) | 'pdo' | driver class name | fn(ContainerInterface $c): QueryCacheDriverInterface
+    'ttl'    => 300,     // seconds
+],
+```
+
+| `driver` | Storage |
 |---|---|
-| SELECT | Checks cache before executing; stores `fetchAll()` result on miss |
-| INSERT / UPDATE / DELETE / REPLACE | Executes normally; bumps version counter for affected tables |
-| System tables (`_query_cache`, `_table_version`, `_schema_state`) | Always bypass cache |
+| `'null'` | None — caching disabled |
+| `'pdo'` | `PdoQueryCacheDriver`: tables `_cache_entries` and `_cache_versions`, created on first use, on a **dedicated connection** opened only when the cache is first used |
+| class name | Any `QueryCacheDriverInterface` implementation, resolved from the container |
+| Closure | Factory receiving the container |
 
-Only `fetchAll()` results are cached. `fetch()` and `fetchColumn()` always hit the database.
+An invalid value fails fast in `Dashboard::create()` with an `InvalidArgumentException`.
 
-Default TTL is 300 seconds. The cache is stored in the `_query_cache` table and never goes stale: a write to table `T` makes all cached SELECT keys that referenced `T` unreachable — they can never be served after the write.
+### How invalidation works
+
+Every write bumps a per-table version counter; every cached SELECT's key includes the versions of all tables it reads, read *before* the query runs. A write therefore rotates the key of every query on that table, and a result computed before a write can never be served after it — even when the read and the write race. Superseded entries are never read again and expire after the TTL.
+
+| Statement | Behaviour |
+|---|---|
+| Plain SELECT over application tables | Served from cache, or executed and stored on a miss |
+| INSERT / UPDATE / DELETE / REPLACE | Executed, then the written tables' versions are bumped |
+| ALTER / DROP / TRUNCATE / RENAME | Executed, then the changed tables' versions are bumped |
+| CREATE TABLE / CREATE INDEX | Executed; no bump (idempotent `IF NOT EXISTS` runs on every boot) |
+| SELECT with `NOW()`, `CURRENT_TIMESTAMP`, `RAND()`, `UUID()`, `datetime('now')`, … | Never cached |
+| `FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `SELECT … INTO` | Never cached |
+| `SHOW`, `DESCRIBE`, `EXPLAIN`, `PRAGMA`, `information_schema`, SQLite catalog | Never cached |
+| Inside a transaction | Reads bypass the cache; bumps are deferred to `commit()`, dropped on `rollBack()` |
+
+`exec()`, `query()` and `prepare()`/`execute()` all go through the same rules, and schema-qualified names (`app.users`, `` `app`.`users` ``) are recognised.
+
+A cache hit behaves exactly like an executed statement: `fetch()`, `fetchAll()`, `fetchColumn()`, `fetchObject()`, `foreach`, `rowCount()` and `columnCount()` in the `ASSOC`, `NUM`, `BOTH`, `OBJ`, `COLUMN` and `KEY_PAIR` modes (and `FETCH_DEFAULT` resolving to one of them). Other modes such as `FETCH_CLASS` or `FETCH_GROUP` transparently run the real query and continue from the same row.
+
+If the cache store is unavailable, queries fall back to the database instead of failing; a write whose version bump fails still succeeds.
+
+### Writing a driver
+
+Implement `QueryCacheDriverInterface` (`get`, `set`, `versions`, `bump`, `flush`, `prune`). A driver must:
+
+- increment versions atomically, and never let them decrease (not even on `flush()`);
+- share state between web and CLI processes — otherwise a write from a cron job will not invalidate entries cached by PHP-FPM;
+- never run statements on the application connection: its own queries would change connection state such as `lastInsertId()` between the application's statements.
+
+### Pruning
+
+Expired entries are not removed automatically. Call `prune()` periodically, e.g. from a scheduled task:
+
+```php
+$container->get(\rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface::class)->prune();
+```
+
+### Upgrading from 6.x
+
+- The cache is now disabled unless `query_cache.driver` is set; set `'driver' => 'pdo'` to keep database-backed caching.
+- `pdo.raw` is an alias of `PDO::class` rather than a second connection.
+- The old `_query_cache` and `_table_version` tables are no longer used or created and can be dropped.
+- Custom drivers must implement the new `QueryCacheDriverInterface` (`versions()`, `bump()`, `prune()`; `set()` takes no tags; `invalidate()` is gone).
 
 
 ## Plugin extension points
@@ -410,6 +460,8 @@ See [`docs/templating.md`](docs/templating.md) for the full reference.
 - [`ArrayQueryCacheDriver`](#arrayquerycachedriver) — `rafalmasiarek\DashboardKit\Cache\Driver`
 - [`NullQueryCacheDriver`](#nullquerycachedriver) — `rafalmasiarek\DashboardKit\Cache\Driver`
 - [`PdoQueryCacheDriver`](#pdoquerycachedriver) — `rafalmasiarek\DashboardKit\Cache\Driver`
+- [`FetchSettings`](#fetchsettings) — `rafalmasiarek\DashboardKit\Cache`
+- [`QueryCacheDriverFactory`](#querycachedriverfactory) — `rafalmasiarek\DashboardKit\Cache`
 - [`SqlTableExtractor`](#sqltableextractor) — `rafalmasiarek\DashboardKit\Cache`
 - [`TransactionState`](#transactionstate) — `rafalmasiarek\DashboardKit\Cache`
 - [`AuthController`](#authcontroller) — `rafalmasiarek\DashboardKit\Controllers`
@@ -479,30 +531,35 @@ See [`docs/templating.md`](docs/templating.md) for the full reference.
 
 *class* — `rafalmasiarek\DashboardKit\Cache\CachingPdo` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L26)
 
-PDO subclass that caches SELECT query results with tag-based invalidation.
+PDO subclass that caches SELECT query results with version-based invalidation.
 
 Drop-in replacement for PDO: type-compatible (extends PDO), registered as PDO::class in the DI container. All prepared statements automatically become CachingStatement instances via PDO::ATTR_STATEMENT_CLASS.
 
-exec() is overridden to invalidate tagged cache entries after data-modifying statements that bypass prepare/execute (e.g. raw INSERT/UPDATE/DELETE strings).
+exec() and query() are overridden so statements that bypass prepare/execute still bump the versions of the tables they write.
 
-The backing driver must be constructed against a separate raw PDO connection ('pdo.raw' in the container) to avoid a circular dependency — the driver itself queries _query_cache, which is already excluded from caching in CachingStatement (SYSTEM_TABLES).
+The driver must never execute statements on this connection (see QueryCacheDriverInterface): a database-backed driver needs a dedicated one.
 
 extends `PDO`
 
-**Depends on:** [`QueryCacheDriverInterface`](#querycachedriverinterface), [`SqlTableExtractor`](#sqltableextractor), [`TransactionState`](#transactionstate)
+**Depends on:** [`QueryCacheDriverInterface`](#querycachedriverinterface), [`SqlTableExtractor`](#sqltableextractor), [`TransactionState`](#transactionstate), [`FetchSettings`](#fetchsettings)
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
 | `$extractor` | [`SqlTableExtractor`](#sqltableextractor) | private | Shared SQL table name parser reused across all exec() calls. |
 | `$txState` | [`TransactionState`](#transactionstate) | private | Shared transaction state bag coordinating this connection and all its prepared statements. |
+| `$fetchSettings` | [`FetchSettings`](#fetchsettings) | private | Fetch attributes shared with statements so cached results are shaped like live ones. |
+| `$cachingEnabled` | `bool` | private | False when the attached driver is NullQueryCacheDriver. |
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
 | [`__construct()`](#cachingpdo-__construct) | public | — | — |
+| [`isCachingEnabled()`](#cachingpdo-iscachingenabled) | public | `bool` | Returns true when a storing cache driver is attached. |
+| [`setAttribute()`](#cachingpdo-setattribute) | public | `bool` | Sets a connection attribute, keeping fetch settings shared with statements in sync. |
+| [`query()`](#cachingpdo-query) | public | `PDOStatement\|false` | Prepares and executes a statement through the cache layer. Native PDO::query() executes internally, bypassing CachingStatement::execute(), so it neither used the cache nor invalidated it on writes. |
 | [`table()`](#cachingpdo-table) | public | `string` | Returns the prefixed table name for use in raw SQL queries. Use this in every handler that builds SQL manually so that the configured table prefix is applied consistently: $db->prepare("SELECT * FROM `" . $db->table('short_links') . "` WHERE ...") When no prefix is configured, the name is returned as-is. |
-| [`exec()`](#cachingpdo-exec) | public | `int\|false` | Executes a raw SQL statement and invalidates cache entries for write statements. DDL statements (CREATE, ALTER, DROP) are executed unchanged; they are not detected as writes and do not trigger invalidation. When a transaction is active, dirty table names are accumulated in TransactionState rather than invalidated immediately; CachingPdo::commit() flushes them once the transaction is durably written. |
+| [`exec()`](#cachingpdo-exec) | public | `int\|false` | Executes a raw SQL statement and bumps the versions of the tables it writes. DDL statements that change existing tables (ALTER, DROP, TRUNCATE, RENAME) bump them like data writes; CREATE never does. When a transaction is active, dirty table names are accumulated in TransactionState rather than bumped immediately; CachingPdo::commit() bumps them once the transaction is durably written. |
 | [`beginTransaction()`](#cachingpdo-begintransaction) | public | `bool` | Starts a PDO transaction and enables transaction-mode on the shared state. While the transaction is active, CachingStatement will bypass the query cache on reads and accumulate write table names in TransactionState::$dirtyTables rather than invalidating immediately. |
-| [`commit()`](#cachingpdo-commit) | public | `bool` | Commits the active transaction and invalidates cache entries for all tables written during it. Invalidation is deferred until commit so that concurrent readers only see the cache purge after the transaction is durably written, not mid-flight. |
+| [`commit()`](#cachingpdo-commit) | public | `bool` | Commits the active transaction and bumps the versions of all tables written during it. The bump is deferred until commit: a reader that reads versions before the commit stores its result under versions the bump then supersedes. |
 | [`rollBack()`](#cachingpdo-rollback) | public | `bool` | Rolls back the active transaction and discards accumulated dirty-table tracking. No invalidation is issued — rolled-back writes never reached the DB, so cached SELECT results remain valid and no cache purge is needed. |
 
 <details>
@@ -510,7 +567,7 @@ extends `PDO`
 
 #### `CachingPdo __construct()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L51)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L65)
 
 ```php
 public function __construct(string $dsn, string $username, string $password, array $options, QueryCacheDriverInterface $driver, int $defaultTtl, string $tablePrefix)
@@ -522,9 +579,77 @@ public function __construct(string $dsn, string $username, string $password, arr
 | `$username` | `string` | Database user. |
 | `$password` | `string` | Database password. |
 | `$options` | `array<int, mixed>` | PDO driver options. |
-| `$driver` | [`QueryCacheDriverInterface`](#querycachedriverinterface) | Tag-based cache driver (must use raw PDO internally). |
+| `$driver` | [`QueryCacheDriverInterface`](#querycachedriverinterface) | Cache driver; must not use this connection. |
 | `$defaultTtl` | `int` | Default cache TTL in seconds. Default: 300. |
 | `$tablePrefix` | `string` | Optional prefix prepended by table(). Default: ''. |
+
+</details>
+
+<details>
+<summary><code>isCachingEnabled()</code></summary>
+
+#### `CachingPdo isCachingEnabled()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L102)
+
+```php
+public function isCachingEnabled(): bool
+```
+
+Returns true when a storing cache driver is attached.
+
+**Returns:** `bool` — False for NullQueryCacheDriver, where this connection behaves as plain PDO.
+
+</details>
+
+<details>
+<summary><code>setAttribute()</code></summary>
+
+#### `CachingPdo setAttribute()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L117)
+
+```php
+public function setAttribute(int $attribute, mixed $value): bool
+```
+
+Sets a connection attribute, keeping fetch settings shared with statements in sync.
+
+| Param | Type | Description |
+|---|---|---|
+| `$attribute` | `int` | PDO::ATTR_* constant. |
+| `$value` | `mixed` | Attribute value. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>query()</code></summary>
+
+#### `CachingPdo query()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L143)
+
+```php
+public function query(string $query, ?int $fetchMode, mixed $fetchModeArgs): PDOStatement|false
+```
+
+Prepares and executes a statement through the cache layer.
+
+Native PDO::query() executes internally, bypassing CachingStatement::execute(), so it neither used the cache nor invalidated it on writes.
+
+| Param | Type | Description |
+|---|---|---|
+| `$query` | `string` | SQL to run. |
+| `$fetchMode` | `int\|null` | Optional PDO::FETCH_* mode for the returned statement. |
+| `$fetchModeArgs` | `mixed` | — |
+
+**Returns:** `PDOStatement\|false` — Executed statement, or false on failure in silent error mode.
+
+| Throws | When |
+|---|---|
+| `\PDOException` | When preparing or executing fails and the connection uses ERRMODE_EXCEPTION. |
 
 </details>
 
@@ -533,7 +658,7 @@ public function __construct(string $dsn, string $username, string $password, arr
 
 #### `CachingPdo table()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L83)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L173)
 
 ```php
 public function table(string $name): string
@@ -558,17 +683,17 @@ When no prefix is configured, the name is returned as-is.
 
 #### `CachingPdo exec()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L101)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L191)
 
 ```php
 public function exec(string $statement): int|false
 ```
 
-Executes a raw SQL statement and invalidates cache entries for write statements.
+Executes a raw SQL statement and bumps the versions of the tables it writes.
 
-DDL statements (CREATE, ALTER, DROP) are executed unchanged; they are not detected as writes and do not trigger invalidation.
+DDL statements that change existing tables (ALTER, DROP, TRUNCATE, RENAME) bump them like data writes; CREATE never does.
 
-When a transaction is active, dirty table names are accumulated in TransactionState rather than invalidated immediately; CachingPdo::commit() flushes them once the transaction is durably written.
+When a transaction is active, dirty table names are accumulated in TransactionState rather than bumped immediately; CachingPdo::commit() bumps them once the transaction is durably written.
 
 | Param | Type | Description |
 |---|---|---|
@@ -583,7 +708,7 @@ When a transaction is active, dirty table names are accumulated in TransactionSt
 
 #### `CachingPdo beginTransaction()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L128)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L218)
 
 ```php
 public function beginTransaction(): bool
@@ -602,15 +727,15 @@ While the transaction is active, CachingStatement will bypass the query cache on
 
 #### `CachingPdo commit()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L146)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L236)
 
 ```php
 public function commit(): bool
 ```
 
-Commits the active transaction and invalidates cache entries for all tables written during it.
+Commits the active transaction and bumps the versions of all tables written during it.
 
-Invalidation is deferred until commit so that concurrent readers only see the cache purge after the transaction is durably written, not mid-flight.
+The bump is deferred until commit: a reader that reads versions before the commit stores its result under versions the bump then supersedes.
 
 **Returns:** `bool`
 
@@ -621,7 +746,7 @@ Invalidation is deferred until commit so that concurrent readers only see the ca
 
 #### `CachingPdo rollBack()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L166)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingPdo.php#L256)
 
 ```php
 public function rollBack(): bool
@@ -637,54 +762,80 @@ No invalidation is issued — rolled-back writes never reached the DB, so cached
 
 ## `CachingStatement`
 
-*final class* — `rafalmasiarek\DashboardKit\Cache\CachingStatement` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L32)
+*final class* — `rafalmasiarek\DashboardKit\Cache\CachingStatement` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L41)
 
-PDOStatement subclass that transparently caches SELECT results using tag-based invalidation.
+PDOStatement subclass that transparently caches SELECT results using version-based invalidation.
 
 Instantiated automatically by CachingPdo via PDO::ATTR_STATEMENT_CLASS. Never constructed directly.
 
-Behaviour per statement type: SELECT  — checks the driver before executing; on miss, executes and caches the fetchAll() result keyed by sql + params (no version embedding). WRITE   — executes normally, then invalidates all cache entries tagged with the affected table names. SYSTEM  — queries touching _query_cache or _schema_state are always passed through to PDO unchanged (no caching, no invalidation). TRANSACTION-ACTIVE — bypasses cache entirely; write table names are appended to TransactionState::$dirtyTables for deferred invalidation on commit.
+Behaviour per statement type: SELECT  — checks the driver before executing; on a miss, executes, captures the full result set in a canonical form (column names + numeric rows) and caches it keyed by sql + params + read tables' versions. WRITE   — INSERT/UPDATE/DELETE/REPLACE and DDL; executes normally, then bumps the versions of the affected tables. UNCACHEABLE — reads that are not a plain SELECT over application data (no tables, volatile functions, locking reads, catalog tables) pass through to PDO unchanged. SYSTEM  — queries touching cache or schema-state system tables are always passed through to PDO unchanged (no caching, no invalidation). TRANSACTION-ACTIVE — bypasses cache entirely; write table names are appended to TransactionState::$dirtyTables for deferred invalidation on commit.
 
-Only fetchAll() results are cached. fetch() and fetchColumn() always hit the DB. The cache key is md5(sql + params) — no version numbers embedded. Invalidation is tag-driven: a write to table T deletes every entry tagged with T.
+A cached SELECT behaves like an executed one for every fetch API: fetch(), fetchAll(), fetchColumn(), fetchObject(), iteration, rowCount() and columnCount(), in the ASSOC, NUM, BOTH, OBJ, COLUMN and KEY_PAIR modes (and FETCH_DEFAULT resolving to one of them). Anything else — other modes, scrollable cursors, getColumnMeta() — transparently runs the real query and continues from the same row, so a cache hit is never observable as different behaviour.
 
 extends `PDOStatement`
 
-**Depends on:** [`QueryCacheDriverInterface`](#querycachedriverinterface), [`SqlTableExtractor`](#sqltableextractor), [`TransactionState`](#transactionstate)
+**Depends on:** [`QueryCacheDriverInterface`](#querycachedriverinterface), [`SqlTableExtractor`](#sqltableextractor), [`TransactionState`](#transactionstate), [`FetchSettings`](#fetchsettings)
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
 | `$boundValues` | `array<string\|int, mixed>` | private | Values captured by bindValue() calls, used to build the cache key when execute() is called without an explicit $params array. |
-| `$hitResult` | `list<mixed>\|null` | private | Populated on a cache hit; consumed and cleared by fetchAll(). |
-| `$pendingKey` | `string\|null` | private | Cache key waiting to be written after a SELECT miss. Set in execute(), consumed in fetchAll(). |
-| `$pendingTags` | `list<string>\|null` | private | Table tags associated with the pending cache write. Set alongside $pendingKey in execute(), consumed in fetchAll(). |
-| `$fromCache` | `bool` | private | True when the last execute() was served from cache. |
+| `$boundParams` | `array<string\|int, mixed>` | private | Variables bound by reference with bindParam(), read at execute() time. |
+| `$statementFetchMode` | `array{int, list<mixed>}\|null` | private | Fetch mode and arguments set with setFetchMode(), or null when unset. |
+| `$hitColumns` | `list<string>\|null` | private | Column names of the result set being served from cache, or null when the statement is a live PDO result. |
+| `$hitRows` | `list<list<mixed>>` | private | Rows (numeric, in column order) of the result set being served from cache. |
+| `$cursor` | `int` | private | Index of the next cached row to return. |
+| `$hitParams` | `array<mixed>\|null` | private | Parameters of the execute() call being served from cache, replayed when the real query must run. |
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
 | [`__construct()`](#cachingstatement-__construct) | protected | — | — |
 | [`bindValue()`](#cachingstatement-bindvalue) | public | `bool` | Intercepts parameter binding to track values for cache-key construction. |
+| [`bindParam()`](#cachingstatement-bindparam) | public | `bool` | Intercepts by-reference binding so the variable's value at execute() time is part of the cache key. |
 | [`execute()`](#cachingstatement-execute) | public | `bool` | Executes the statement with transparent cache read-through for SELECTs. |
-| [`fetchAll()`](#cachingstatement-fetchall) | public | `list<mixed>` | Returns cached rows on a hit, or fetches and stores them on a miss. |
-| [`buildKey()`](#cachingstatement-buildkey) | private | `string` | Builds a deterministic cache key from the SQL and its bound parameters. No version numbers are embedded — invalidation is handled by tag deletion rather than key rotation, so the key remains stable across writes. |
-| [`reset()`](#cachingstatement-reset) | private | `void` | Resets all per-execution state before each execute() call. |
+| [`bumpSafely()`](#cachingstatement-bumpsafely) | public static | `void` | Bumps table versions, swallowing driver failures. The application's write has already succeeded; failing it because the cache store is unavailable would report a false error. Entries cached before the write then stay reachable until they expire. |
+| [`fetch()`](#cachingstatement-fetch) | public | `mixed` | Fetches the next row, from cache when the result set is cached. |
+| [`fetchAll()`](#cachingstatement-fetchall) | public | `list<mixed>\|array<mixed>` | Returns all remaining rows, from cache when the result set is cached. |
+| [`fetchColumn()`](#cachingstatement-fetchcolumn) | public | `mixed` | Returns one column of the next row, from cache when the result set is cached. |
+| [`fetchObject()`](#cachingstatement-fetchobject) | public | `object\|false` | Returns the next row as an object, from cache for plain stdClass objects. |
+| [`getIterator()`](#cachingstatement-getiterator) | public | `Iterator<int, mixed>` | Iterates remaining rows in the statement's fetch mode, from cache when cached. |
+| [`setFetchMode()`](#cachingstatement-setfetchmode) | public | `true` | Records the statement-level fetch mode, then applies it to the live statement. |
+| [`rowCount()`](#cachingstatement-rowcount) | public | `int` | Returns the number of rows in the result set; for a cached SELECT, all its rows. |
+| [`columnCount()`](#cachingstatement-columncount) | public | `int` | Returns the number of columns in the result set. |
+| [`getColumnMeta()`](#cachingstatement-getcolumnmeta) | public | `array<string, mixed>\|false` | Returns column metadata; a cached result set runs the real query first. |
+| [`closeCursor()`](#cachingstatement-closecursor) | public | `bool` | Frees the result set. |
+| [`nextRowset()`](#cachingstatement-nextrowset) | public | `bool` | Advances to the next rowset; a cached result always has exactly one. |
+| [`errorCode()`](#cachingstatement-errorcode) | public | `string\|null` | Returns the SQLSTATE of the last operation; a cache hit reports success. |
+| [`errorInfo()`](#cachingstatement-errorinfo) | public | `array{string\|null, int\|string\|null, string\|null}` | Returns error information of the last operation; a cache hit reports success. |
+| [`capture()`](#cachingstatement-capture) | private | `array{columns: list<string>, rows: list<list<mixed>>}\|null` | Captures the live result set in canonical form: column names plus numeric rows. Returns null, leaving the cursor untouched, when the driver cannot report column names — the result is then simply not cached. |
+| [`serve()`](#cachingstatement-serve) | private | `void` | Switches the statement to serving the given canonical result set. |
+| [`goLive()`](#cachingstatement-golive) | private | `void` | Replaces the cached result set with a live execution positioned at the same row. |
+| [`resolveMode()`](#cachingstatement-resolvemode) | private | `array{int, list<mixed>}` | Resolves FETCH_DEFAULT to the statement's or the connection's fetch mode. |
+| [`canServeMode()`](#cachingstatement-canservemode) | private | `bool` | Returns true when a cached result can be served in the given default mode. |
+| [`canServeFetchAll()`](#cachingstatement-canservefetchall) | private | `bool` | Returns true when fetchAll() can be served from cache with these arguments. |
+| [`shapeRow()`](#cachingstatement-shaperow) | private | `array<int\|string, mixed>\|object` | Shapes one numeric row into the requested row mode, as PDO would. |
+| [`columnNames()`](#cachingstatement-columnnames) | private | `list<string>` | Returns the cached column names with the connection's ATTR_CASE applied. |
+| [`currentBindings()`](#cachingstatement-currentbindings) | private | `array<string\|int, mixed>` | Returns the parameters execute() will use when called without an explicit array. |
+| [`buildKey()`](#cachingstatement-buildkey) | private | `string` | Builds a deterministic cache key from the SQL, its parameters and the read tables' versions. A write bumps a table's version, which rotates the key of every query reading that table; entries under the old key are never read again. |
+| [`reset()`](#cachingstatement-reset) | private | `void` | Drops any cached result set before each execute() call or when going live. |
 
 <details>
 <summary><code>__construct()</code></summary>
 
 #### `CachingStatement __construct()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L85)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L116)
 
 ```php
-protected function __construct(QueryCacheDriverInterface $driver, int $defaultTtl, SqlTableExtractor $extractor, TransactionState $txState)
+protected function __construct(QueryCacheDriverInterface $driver, int $defaultTtl, SqlTableExtractor $extractor, TransactionState $txState, FetchSettings $fetchSettings)
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `$driver` | [`QueryCacheDriverInterface`](#querycachedriverinterface) | Tag-based cache driver. |
+| `$driver` | [`QueryCacheDriverInterface`](#querycachedriverinterface) | Cache driver. |
 | `$defaultTtl` | `int` | Cache entry TTL in seconds. |
 | `$extractor` | [`SqlTableExtractor`](#sqltableextractor) | SQL table-name parser. |
 | `$txState` | [`TransactionState`](#transactionstate) | Shared transaction coordination bag from CachingPdo. |
+| `$fetchSettings` | [`FetchSettings`](#fetchsettings) | Connection fetch attributes from CachingPdo. |
 
 </details>
 
@@ -693,7 +844,7 @@ protected function __construct(QueryCacheDriverInterface $driver, int $defaultTt
 
 #### `CachingStatement bindValue()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L100)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L132)
 
 ```php
 public function bindValue(string|int $param, mixed $value, int $type): bool
@@ -712,11 +863,36 @@ Intercepts parameter binding to track values for cache-key construction.
 </details>
 
 <details>
+<summary><code>bindParam()</code></summary>
+
+#### `CachingStatement bindParam()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L152)
+
+```php
+public function bindParam(string|int $param, mixed $var, int $type, int $maxLength, mixed $driverOptions): bool
+```
+
+Intercepts by-reference binding so the variable's value at execute() time is part of the cache key.
+
+| Param | Type | Description |
+|---|---|---|
+| `$param` | `string\|int` | Parameter name or positional index. |
+| `$var` | `mixed` | Variable bound by reference. |
+| `$type` | `int` | PDO::PARAM_* constant. |
+| `$maxLength` | `int` | Maximum length for output parameters. |
+| `$driverOptions` | `mixed` | Driver-specific options. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
 <summary><code>execute()</code></summary>
 
 #### `CachingStatement execute()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L112)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L170)
 
 ```php
 public function execute(?array $params): bool
@@ -733,24 +909,455 @@ Executes the statement with transparent cache read-through for SELECTs.
 </details>
 
 <details>
+<summary><code>bumpSafely()</code></summary>
+
+#### `CachingStatement bumpSafely()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L253)
+
+*`@internal`* — Shared with CachingPdo.
+
+```php
+public static function bumpSafely(QueryCacheDriverInterface $driver, array $tables): void
+```
+
+Bumps table versions, swallowing driver failures.
+
+The application's write has already succeeded; failing it because the cache store is unavailable would report a false error. Entries cached before the write then stay reachable until they expire.
+
+| Param | Type | Description |
+|---|---|---|
+| `$driver` | [`QueryCacheDriverInterface`](#querycachedriverinterface) | Cache driver. |
+| `$tables` | `list<string>` | Written table names. |
+
+</details>
+
+<details>
+<summary><code>fetch()</code></summary>
+
+#### `CachingStatement fetch()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L271)
+
+```php
+public function fetch(int $mode, int $cursorOrientation, int $cursorOffset): mixed
+```
+
+Fetches the next row, from cache when the result set is cached.
+
+| Param | Type | Description |
+|---|---|---|
+| `$mode` | `int` | PDO::FETCH_* mode. |
+| `$cursorOrientation` | `int` | PDO::FETCH_ORI_* orientation. |
+| `$cursorOffset` | `int` | Offset for absolute/relative orientations. |
+
+**Returns:** `mixed` — Row in the requested shape, or false when no rows remain.
+
+</details>
+
+<details>
 <summary><code>fetchAll()</code></summary>
 
 #### `CachingStatement fetchAll()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L169)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L294)
 
 ```php
 public function fetchAll(int $mode, mixed $args): array
 ```
 
-Returns cached rows on a hit, or fetches and stores them on a miss.
+Returns all remaining rows, from cache when the result set is cached.
 
 | Param | Type | Description |
 |---|---|---|
 | `$mode` | `int` | PDO::FETCH_* mode. |
 | `$args` | `mixed` | — |
 
-**Returns:** `list<mixed>`
+**Returns:** `list<mixed>\|array<mixed>`
+
+</details>
+
+<details>
+<summary><code>fetchColumn()</code></summary>
+
+#### `CachingStatement fetchColumn()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L329)
+
+```php
+public function fetchColumn(int $column): mixed
+```
+
+Returns one column of the next row, from cache when the result set is cached.
+
+| Param | Type | Description |
+|---|---|---|
+| `$column` | `int` | Zero-based column index. |
+
+**Returns:** `mixed` — Column value, or false when no rows remain.
+
+</details>
+
+<details>
+<summary><code>fetchObject()</code></summary>
+
+#### `CachingStatement fetchObject()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L351)
+
+```php
+public function fetchObject(?string $class, array $constructorArgs): object|false
+```
+
+Returns the next row as an object, from cache for plain stdClass objects.
+
+| Param | Type | Description |
+|---|---|---|
+| `$class` | `string\|null` | Class to instantiate. |
+| `$constructorArgs` | `array<int, mixed>` | Constructor arguments. |
+
+**Returns:** `object\|false` — Row object, or false when no rows remain.
+
+</details>
+
+<details>
+<summary><code>getIterator()</code></summary>
+
+#### `CachingStatement getIterator()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L368)
+
+```php
+public function getIterator(): Iterator
+```
+
+Iterates remaining rows in the statement's fetch mode, from cache when cached.
+
+**Returns:** `Iterator<int, mixed>`
+
+</details>
+
+<details>
+<summary><code>setFetchMode()</code></summary>
+
+#### `CachingStatement setFetchMode()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L390)
+
+```php
+public function setFetchMode(int $mode, mixed $args): true
+```
+
+Records the statement-level fetch mode, then applies it to the live statement.
+
+| Param | Type | Description |
+|---|---|---|
+| `$mode` | `int` | PDO::FETCH_* mode. |
+| `$args` | `mixed` | — |
+
+**Returns:** `true`
+
+</details>
+
+<details>
+<summary><code>rowCount()</code></summary>
+
+#### `CachingStatement rowCount()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L406)
+
+```php
+public function rowCount(): int
+```
+
+Returns the number of rows in the result set; for a cached SELECT, all its rows.
+
+**Returns:** `int`
+
+</details>
+
+<details>
+<summary><code>columnCount()</code></summary>
+
+#### `CachingStatement columnCount()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L416)
+
+```php
+public function columnCount(): int
+```
+
+Returns the number of columns in the result set.
+
+**Returns:** `int`
+
+</details>
+
+<details>
+<summary><code>getColumnMeta()</code></summary>
+
+#### `CachingStatement getColumnMeta()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L428)
+
+```php
+public function getColumnMeta(int $column): array|false
+```
+
+Returns column metadata; a cached result set runs the real query first.
+
+| Param | Type | Description |
+|---|---|---|
+| `$column` | `int` | Zero-based column index. |
+
+**Returns:** `array<string, mixed>\|false`
+
+</details>
+
+<details>
+<summary><code>closeCursor()</code></summary>
+
+#### `CachingStatement closeCursor()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L439)
+
+```php
+public function closeCursor(): bool
+```
+
+Frees the result set.
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>nextRowset()</code></summary>
+
+#### `CachingStatement nextRowset()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L454)
+
+```php
+public function nextRowset(): bool
+```
+
+Advances to the next rowset; a cached result always has exactly one.
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>errorCode()</code></summary>
+
+#### `CachingStatement errorCode()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L464)
+
+```php
+public function errorCode(): ?string
+```
+
+Returns the SQLSTATE of the last operation; a cache hit reports success.
+
+**Returns:** `string\|null`
+
+</details>
+
+<details>
+<summary><code>errorInfo()</code></summary>
+
+#### `CachingStatement errorInfo()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L474)
+
+```php
+public function errorInfo(): array
+```
+
+Returns error information of the last operation; a cache hit reports success.
+
+**Returns:** `array{string\|null, int\|string\|null, string\|null}`
+
+</details>
+
+<details>
+<summary><code>capture()</code></summary>
+
+#### `CachingStatement capture()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L487)
+
+```php
+private function capture(): ?array
+```
+
+Captures the live result set in canonical form: column names plus numeric rows.
+
+Returns null, leaving the cursor untouched, when the driver cannot report column names — the result is then simply not cached.
+
+**Returns:** `array{columns: list<string>, rows: list<list<mixed>>}\|null`
+
+</details>
+
+<details>
+<summary><code>serve()</code></summary>
+
+#### `CachingStatement serve()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L514)
+
+```php
+private function serve(array $payload, ?array $params): void
+```
+
+Switches the statement to serving the given canonical result set.
+
+| Param | Type | Description |
+|---|---|---|
+| `$payload` | `array{columns: list<string>, rows: list<list<mixed>>}` | Cached result set. |
+| `$params` | `array<mixed>\|null` | Parameters of the execute() call. |
+
+</details>
+
+<details>
+<summary><code>goLive()</code></summary>
+
+#### `CachingStatement goLive()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L529)
+
+```php
+private function goLive(): void
+```
+
+Replaces the cached result set with a live execution positioned at the same row.
+
+| Throws | When |
+|---|---|
+| `PDOException` | When re-executing the query fails and the connection uses ERRMODE_EXCEPTION. |
+
+</details>
+
+<details>
+<summary><code>resolveMode()</code></summary>
+
+#### `CachingStatement resolveMode()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L553)
+
+```php
+private function resolveMode(int $mode, array $args): array
+```
+
+Resolves FETCH_DEFAULT to the statement's or the connection's fetch mode.
+
+| Param | Type | Description |
+|---|---|---|
+| `$mode` | `int` | Requested PDO::FETCH_* mode. |
+| `$args` | `list<mixed>` | Requested mode arguments. |
+
+**Returns:** `array{int, list<mixed>}` — Effective mode and arguments.
+
+</details>
+
+<details>
+<summary><code>canServeMode()</code></summary>
+
+#### `CachingStatement canServeMode()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L569)
+
+```php
+private function canServeMode(int $mode): bool
+```
+
+Returns true when a cached result can be served in the given default mode.
+
+| Param | Type | Description |
+|---|---|---|
+| `$mode` | `int` | Effective PDO::FETCH_* mode. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>canServeFetchAll()</code></summary>
+
+#### `CachingStatement canServeFetchAll()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L582)
+
+```php
+private function canServeFetchAll(int $mode, array $args): bool
+```
+
+Returns true when fetchAll() can be served from cache with these arguments.
+
+| Param | Type | Description |
+|---|---|---|
+| `$mode` | `int` | Effective PDO::FETCH_* mode. |
+| `$args` | `list<mixed>` | Mode arguments. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>shapeRow()</code></summary>
+
+#### `CachingStatement shapeRow()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L602)
+
+```php
+private function shapeRow(array $row, int $mode): array|object
+```
+
+Shapes one numeric row into the requested row mode, as PDO would.
+
+| Param | Type | Description |
+|---|---|---|
+| `$row` | `list<mixed>` | Row values in column order. |
+| `$mode` | `int` | One of ROW_MODES. |
+
+**Returns:** `array<int\|string, mixed>\|object`
+
+</details>
+
+<details>
+<summary><code>columnNames()</code></summary>
+
+#### `CachingStatement columnNames()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L624)
+
+```php
+private function columnNames(): array
+```
+
+Returns the cached column names with the connection's ATTR_CASE applied.
+
+**Returns:** `list<string>`
+
+</details>
+
+<details>
+<summary><code>currentBindings()</code></summary>
+
+#### `CachingStatement currentBindings()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L638)
+
+```php
+private function currentBindings(): array
+```
+
+Returns the parameters execute() will use when called without an explicit array.
+
+**Returns:** `array<string\|int, mixed>`
 
 </details>
 
@@ -759,20 +1366,21 @@ Returns cached rows on a hit, or fetches and stores them on a miss.
 
 #### `CachingStatement buildKey()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L199)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L660)
 
 ```php
-private function buildKey(string $sql, array $params): string
+private function buildKey(string $sql, array $params, array $versions): string
 ```
 
-Builds a deterministic cache key from the SQL and its bound parameters.
+Builds a deterministic cache key from the SQL, its parameters and the read tables' versions.
 
-No version numbers are embedded — invalidation is handled by tag deletion rather than key rotation, so the key remains stable across writes.
+A write bumps a table's version, which rotates the key of every query reading that table; entries under the old key are never read again.
 
 | Param | Type | Description |
 |---|---|---|
-| `$sql` | `string` | — |
-| `$params` | `array<mixed>` | — |
+| `$sql` | `string` | Statement SQL. |
+| `$params` | `array<mixed>` | Effective parameters. |
+| `$versions` | `array<string, int>` | Version per read table, sorted by table name. |
 
 **Returns:** `string`
 
@@ -783,57 +1391,82 @@ No version numbers are embedded — invalidation is handled by tag deletion rath
 
 #### `CachingStatement reset()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L207)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/CachingStatement.php#L670)
 
 ```php
 private function reset(): void
 ```
 
-Resets all per-execution state before each execute() call.
+Drops any cached result set before each execute() call or when going live.
 
 </details>
 
 ## `ArrayQueryCacheDriver`
 
-*final class* — `rafalmasiarek\DashboardKit\Cache\Driver\ArrayQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L19)
+*`@api`*
 
-In-memory per-request query cache driver backed by a plain PHP array.
+*final class* — `rafalmasiarek\DashboardKit\Cache\Driver\ArrayQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L22)
 
-Entries exist only for the lifetime of the current request and are never persisted. Useful for tests, for reducing repeated identical queries within a single request when a persistent cache backend is unavailable, or as a first-level cache in front of a slower driver.
+In-memory cache driver scoped to the current process.
+
+Entries and versions vanish when the process ends and are not shared with other processes, so a write in another process does not invalidate this one. Suitable for tests and single-process CLI tools only.
 
 implements [`QueryCacheDriverInterface`](#querycachedriverinterface)
 
-**Package:** `rafalmasiarek\DashboardKit\Cache`
+**Depends on:** [`ClockInterface`](#clockinterface)
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
-| `$store` | `array<string, array{rows: array<mixed>, tags: list<string>, expires_at: int}>` | private | Internal store keyed by cache key. Each entry: ['rows' => list<mixed>, 'tags' => list<string>, 'expires_at' => int] |
+| `$entries` | `array<string, array{payload: array<mixed>, expires_at: int}>` | private | Stored entries keyed by cache key. |
+| `$versions` | `array<string, int>` | private | Version per table name. |
+| `$clock` | [`ClockInterface`](#clockinterface) | private | Clock deciding expiry. |
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
-| [`get()`](#arrayquerycachedriver-get) | public | `array<mixed>\|null` | Returns cached rows if the entry exists and has not expired. |
-| [`set()`](#arrayquerycachedriver-set) | public | `void` | Stores a row set with the given tags and TTL. |
-| [`invalidate()`](#arrayquerycachedriver-invalidate) | public | `void` | Removes all entries whose tag set intersects with the given table names. |
-| [`flush()`](#arrayquerycachedriver-flush) | public | `void` | Removes all entries from the in-memory store. |
+| [`__construct()`](#arrayquerycachedriver-__construct) | public | — | — |
+| [`get()`](#arrayquerycachedriver-get) | public | `array<mixed>\|null` | Retrieves a non-expired entry. |
+| [`set()`](#arrayquerycachedriver-set) | public | `void` | Stores an entry. |
+| [`versions()`](#arrayquerycachedriver-versions) | public | `array<string, int>` | Returns the version of each table. |
+| [`bump()`](#arrayquerycachedriver-bump) | public | `void` | Increments the version of each table. |
+| [`flush()`](#arrayquerycachedriver-flush) | public | `void` | Removes every entry; versions are kept. |
+| [`prune()`](#arrayquerycachedriver-prune) | public | `int` | Removes expired entries. |
+| [`now()`](#arrayquerycachedriver-now) | private | `int` | Returns the current Unix time from the clock. |
+
+<details>
+<summary><code>__construct()</code></summary>
+
+#### `ArrayQueryCacheDriver __construct()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L48)
+
+```php
+public function __construct(?ClockInterface $clock)
+```
+
+| Param | Type | Description |
+|---|---|---|
+| `$clock` | `ClockInterface\|null` | Clock deciding expiry. Defaults to SystemClock. |
+
+</details>
 
 <details>
 <summary><code>get()</code></summary>
 
 #### `ArrayQueryCacheDriver get()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L36)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L60)
 
 ```php
 public function get(string $key): ?array
 ```
 
-Returns cached rows if the entry exists and has not expired.
+Retrieves a non-expired entry.
 
 | Param | Type | Description |
 |---|---|---|
 | `$key` | `string` | Cache key. |
 
-**Returns:** `array<mixed>\|null` — Cached row set, or null on miss or expiry.
+**Returns:** `array<mixed>\|null`
 
 </details>
 
@@ -842,39 +1475,59 @@ Returns cached rows if the entry exists and has not expired.
 
 #### `ArrayQueryCacheDriver set()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L55)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L80)
 
 ```php
-public function set(string $key, array $rows, int $ttl, string $tags): void
+public function set(string $key, array $payload, int $ttl): void
 ```
 
-Stores a row set with the given tags and TTL.
+Stores an entry.
 
 | Param | Type | Description |
 |---|---|---|
 | `$key` | `string` | Cache key. |
-| `$rows` | `array<mixed>` | Row set to cache. |
+| `$payload` | `array<mixed>` | Result set. |
 | `$ttl` | `int` | Time-to-live in seconds. |
-| `$tags` | `string` | — |
 
 </details>
 
 <details>
-<summary><code>invalidate()</code></summary>
+<summary><code>versions()</code></summary>
 
-#### `ArrayQueryCacheDriver invalidate()`
+#### `ArrayQueryCacheDriver versions()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L69)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L94)
 
 ```php
-public function invalidate(string $tags): void
+public function versions(string $tables): array
 ```
 
-Removes all entries whose tag set intersects with the given table names.
+Returns the version of each table.
 
 | Param | Type | Description |
 |---|---|---|
-| `$tags` | `string` | — |
+| `$tables` | `string` | — |
+
+**Returns:** `array<string, int>`
+
+</details>
+
+<details>
+<summary><code>bump()</code></summary>
+
+#### `ArrayQueryCacheDriver bump()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L113)
+
+```php
+public function bump(string $tables): void
+```
+
+Increments the version of each table.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tables` | `string` | — |
 
 </details>
 
@@ -883,47 +1536,81 @@ Removes all entries whose tag set intersects with the given table names.
 
 #### `ArrayQueryCacheDriver flush()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L90)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L125)
 
 ```php
 public function flush(): void
 ```
 
-Removes all entries from the in-memory store.
+Removes every entry; versions are kept.
+
+</details>
+
+<details>
+<summary><code>prune()</code></summary>
+
+#### `ArrayQueryCacheDriver prune()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L137)
+
+```php
+public function prune(): int
+```
+
+Removes expired entries.
+
+**Returns:** `int` — Number of entries removed.
+
+</details>
+
+<details>
+<summary><code>now()</code></summary>
+
+#### `ArrayQueryCacheDriver now()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/ArrayQueryCacheDriver.php#L152)
+
+```php
+private function now(): int
+```
+
+Returns the current Unix time from the clock.
+
+**Returns:** `int`
 
 </details>
 
 ## `NullQueryCacheDriver`
 
-*final class* — `rafalmasiarek\DashboardKit\Cache\Driver\NullQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L18)
+*`@api`*
 
-No-op query cache driver that never stores or returns anything.
+*final class* — `rafalmasiarek\DashboardKit\Cache\Driver\NullQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L16)
 
-Useful in environments where caching is undesirable (e.g. CLI commands, test suites, or deployments without a suitable cache backend). Every read returns null (cache miss), and write operations are silently discarded.
+Cache driver that stores nothing: every lookup is a miss.
 
 implements [`QueryCacheDriverInterface`](#querycachedriverinterface)
 
-**Package:** `rafalmasiarek\DashboardKit\Cache`
-
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
-| [`get()`](#nullquerycachedriver-get) | public | `array<mixed>\|null` | Always reports a cache miss. |
-| [`set()`](#nullquerycachedriver-set) | public | `void` | Discards the row set without storing it. |
-| [`invalidate()`](#nullquerycachedriver-invalidate) | public | `void` | No-op invalidation. |
-| [`flush()`](#nullquerycachedriver-flush) | public | `void` | No-op flush. |
+| [`get()`](#nullquerycachedriver-get) | public | `array<mixed>\|null` | Always misses. |
+| [`set()`](#nullquerycachedriver-set) | public | `void` | Discards the result set. |
+| [`versions()`](#nullquerycachedriver-versions) | public | `array<string, int>` | Reports every table at version 0. |
+| [`bump()`](#nullquerycachedriver-bump) | public | `void` | Does nothing: no entry can be stale. |
+| [`flush()`](#nullquerycachedriver-flush) | public | `void` | Does nothing. |
+| [`prune()`](#nullquerycachedriver-prune) | public | `int` | Does nothing. |
 
 <details>
 <summary><code>get()</code></summary>
 
 #### `NullQueryCacheDriver get()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L26)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L25)
 
 ```php
 public function get(string $key): ?array
 ```
 
-Always reports a cache miss.
+Always misses.
 
 | Param | Type | Description |
 |---|---|---|
@@ -941,36 +1628,56 @@ Always reports a cache miss.
 [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L39)
 
 ```php
-public function set(string $key, array $rows, int $ttl, string $tags): void
+public function set(string $key, array $payload, int $ttl): void
 ```
 
-Discards the row set without storing it.
+Discards the result set.
 
 | Param | Type | Description |
 |---|---|---|
 | `$key` | `string` | Cache key. |
-| `$rows` | `array<mixed>` | Row set to discard. |
-| `$ttl` | `int` | Time-to-live in seconds (ignored). |
-| `$tags` | `string` | — |
+| `$payload` | `array<mixed>` | Result set. |
+| `$ttl` | `int` | Time-to-live in seconds. |
 
 </details>
 
 <details>
-<summary><code>invalidate()</code></summary>
+<summary><code>versions()</code></summary>
 
-#### `NullQueryCacheDriver invalidate()`
+#### `NullQueryCacheDriver versions()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L48)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L52)
 
 ```php
-public function invalidate(string $tags): void
+public function versions(string $tables): array
 ```
 
-No-op invalidation.
+Reports every table at version 0.
 
 | Param | Type | Description |
 |---|---|---|
-| `$tags` | `string` | — |
+| `$tables` | `string` | — |
+
+**Returns:** `array<string, int>`
+
+</details>
+
+<details>
+<summary><code>bump()</code></summary>
+
+#### `NullQueryCacheDriver bump()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L66)
+
+```php
+public function bump(string $tables): void
+```
+
+Does nothing: no entry can be stale.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tables` | `string` | — |
 
 </details>
 
@@ -979,61 +1686,87 @@ No-op invalidation.
 
 #### `NullQueryCacheDriver flush()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L55)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L75)
 
 ```php
 public function flush(): void
 ```
 
-No-op flush.
+Does nothing.
+
+</details>
+
+<details>
+<summary><code>prune()</code></summary>
+
+#### `NullQueryCacheDriver prune()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/NullQueryCacheDriver.php#L86)
+
+```php
+public function prune(): int
+```
+
+Does nothing.
+
+**Returns:** `int` — Always 0.
 
 </details>
 
 ## `PdoQueryCacheDriver`
 
-*final class* — `rafalmasiarek\DashboardKit\Cache\Driver\PdoQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L27)
+*`@api`*
 
-Database-backed tag-based query result cache stored in `_query_cache`.
+*final class* — `rafalmasiarek\DashboardKit\Cache\Driver\PdoQueryCacheDriver` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L36)
 
-Uses a raw PDO connection (never CachingPdo) to avoid a circular dependency. The backing table is created automatically on first use if absent. Each row stores the serialized row set (payload), a JSON array of table tags, and an expiry timestamp. Invalidation deletes all rows whose tags overlap with the given set — no version counters, no stale-key accumulation.
+Database-backed cache driver storing entries in `_cache_entries` and table versions in `_cache_versions`.
 
-MySQL and SQLite are both supported; the driver auto-detects the engine from PDO::ATTR_DRIVER_NAME and adjusts its queries accordingly.
+Must be given a connection of its own — never the application's CachingPdo nor any connection the application issues statements on — because its queries would otherwise change that connection's state (lastInsertId(), errorInfo()) between the application's statements. The connection may be passed lazily as a factory, so it is opened only on first cache use.
+
+Tables are created on demand: the first statement that fails because a table is missing creates both tables and is retried once, so a running system issues no DDL. Timestamps are Unix seconds from the injected clock, so expiry never depends on the database session's time zone. Payloads are PHP-serialized (binary-safe) and unserialized with allowed_classes disabled.
+
+MySQL/MariaDB and SQLite are supported.
 
 implements [`QueryCacheDriverInterface`](#querycachedriverinterface)
 
-**Depends on:** `PDO`, [`ClockInterface`](#clockinterface)
-
-**Package:** `rafalmasiarek\DashboardKit\Cache`
+**Depends on:** `PDO`, `Closure`, [`ClockInterface`](#clockinterface)
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
-| `$driver` | `string` | private | Detected PDO driver name ('mysql' or 'sqlite'). |
+| `$pdo` | `PDO\|null` | private | Opened connection, or null until first use. |
+| `$clock` | [`ClockInterface`](#clockinterface) | private | Clock providing Unix timestamps. |
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
 | [`__construct()`](#pdoquerycachedriver-__construct) | public | — | — |
-| [`get()`](#pdoquerycachedriver-get) | public | `array<mixed>\|null` | Retrieves cached rows by key if the entry exists and has not expired. |
-| [`set()`](#pdoquerycachedriver-set) | public | `void` | Stores a row set with associated tags and a time-to-live. The payload JSON embeds diagnostic metadata (version, timestamps, TTL, table list, row count, column names) alongside the rows for introspection. The tags column is stored separately as a JSON array for SQL-level filtering during invalidation. |
-| [`invalidate()`](#pdoquerycachedriver-invalidate) | public | `void` | Deletes all cache entries tagged with any of the given table names. No-op when called with no tags, preventing accidental full-table deletes. |
-| [`flush()`](#pdoquerycachedriver-flush) | public | `void` | Removes all entries from the cache table unconditionally. |
-| [`prune()`](#pdoquerycachedriver-prune) | public | `int` | Deletes expired cache entries and returns the number of rows removed. Wire this into any scheduled task (e.g. daily cron via dashboard-kit-scheduler) to prevent unbounded table growth from naturally expiring entries that were never explicitly invalidated. |
-| [`ensureTable()`](#pdoquerycachedriver-ensuretable) | private | `void` | Creates or migrates the `_query_cache` table. If the table is absent, it is created with the current schema. If the table exists but is missing the `tags` column (schema from the pre-tag-based version), it is dropped and recreated. Cache data is ephemeral, so the drop is safe. |
+| [`get()`](#pdoquerycachedriver-get) | public | `array<mixed>\|null` | Retrieves a non-expired entry. |
+| [`set()`](#pdoquerycachedriver-set) | public | `void` | Stores an entry, replacing any existing one. |
+| [`versions()`](#pdoquerycachedriver-versions) | public | `array<string, int>` | Returns the version of each table. |
+| [`bump()`](#pdoquerycachedriver-bump) | public | `void` | Atomically increments the version of each table in a single statement. |
+| [`flush()`](#pdoquerycachedriver-flush) | public | `void` | Removes every entry; versions are kept. |
+| [`prune()`](#pdoquerycachedriver-prune) | public | `int` | Removes expired entries. |
+| [`run()`](#pdoquerycachedriver-run) | private | `T` | Runs an operation, creating the tables and retrying once when one is missing. |
+| [`connection()`](#pdoquerycachedriver-connection) | private | `PDO` | Returns the dedicated connection, opening it on first use. |
+| [`isMissingTable()`](#pdoquerycachedriver-ismissingtable) | private | `bool` | Returns true when the exception reports a missing table. |
+| [`isMysql()`](#pdoquerycachedriver-ismysql) | private | `bool` | Returns true for a MySQL or MariaDB connection. |
+| [`createTables()`](#pdoquerycachedriver-createtables) | private | `void` | Creates both cache tables when absent. |
+| [`now()`](#pdoquerycachedriver-now) | private | `int` | Returns the current Unix time from the clock. |
 
 <details>
 <summary><code>__construct()</code></summary>
 
 #### `PdoQueryCacheDriver __construct()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L40)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L70)
 
 ```php
-public function __construct(PDO $pdo, ?ClockInterface $clock)
+public function __construct(PDO|Closure $connection, ?ClockInterface $clock)
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `$pdo` | `PDO` | Raw database connection. Must not be a CachingPdo instance. |
-| `$clock` | `ClockInterface\|null` | Clock for cached_at/expires_at metadata. Defaults to SystemClock. |
+| `$connection` | `PDO\|Closure` | — |
+| `$clock` | `ClockInterface\|null` | Clock for cached_at/expires_at. Defaults to SystemClock. |
 
 </details>
 
@@ -1042,19 +1775,23 @@ public function __construct(PDO $pdo, ?ClockInterface $clock)
 
 #### `PdoQueryCacheDriver get()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L54)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L86)
 
 ```php
 public function get(string $key): ?array
 ```
 
-Retrieves cached rows by key if the entry exists and has not expired.
+Retrieves a non-expired entry.
 
 | Param | Type | Description |
 |---|---|---|
 | `$key` | `string` | Cache key. |
 
-**Returns:** `array<mixed>\|null` — Cached row set, or null on miss or expiry.
+**Returns:** `array<mixed>\|null`
+
+| Throws | When |
+|---|---|
+| `PDOException` | When the database cannot be queried. |
 
 </details>
 
@@ -1063,43 +1800,71 @@ Retrieves cached rows by key if the entry exists and has not expired.
 
 #### `PdoQueryCacheDriver set()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L87)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L116)
 
 ```php
-public function set(string $key, array $rows, int $ttl, string $tags): void
+public function set(string $key, array $payload, int $ttl): void
 ```
 
-Stores a row set with associated tags and a time-to-live.
-
-The payload JSON embeds diagnostic metadata (version, timestamps, TTL, table list, row count, column names) alongside the rows for introspection. The tags column is stored separately as a JSON array for SQL-level filtering during invalidation.
+Stores an entry, replacing any existing one.
 
 | Param | Type | Description |
 |---|---|---|
 | `$key` | `string` | Cache key. |
-| `$rows` | `array<mixed>` | Row set to cache. |
+| `$payload` | `array<mixed>` | Result set. |
 | `$ttl` | `int` | Time-to-live in seconds. |
-| `$tags` | `string` | — |
+
+| Throws | When |
+|---|---|
+| `PDOException` | When the database cannot be written. |
 
 </details>
 
 <details>
-<summary><code>invalidate()</code></summary>
+<summary><code>versions()</code></summary>
 
-#### `PdoQueryCacheDriver invalidate()`
+#### `PdoQueryCacheDriver versions()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L136)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L143)
 
 ```php
-public function invalidate(string $tags): void
+public function versions(string $tables): array
 ```
 
-Deletes all cache entries tagged with any of the given table names.
-
-No-op when called with no tags, preventing accidental full-table deletes.
+Returns the version of each table.
 
 | Param | Type | Description |
 |---|---|---|
-| `$tags` | `string` | — |
+| `$tables` | `string` | — |
+
+**Returns:** `array<string, int>`
+
+| Throws | When |
+|---|---|
+| `PDOException` | When the database cannot be queried. |
+
+</details>
+
+<details>
+<summary><code>bump()</code></summary>
+
+#### `PdoQueryCacheDriver bump()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L178)
+
+```php
+public function bump(string $tables): void
+```
+
+Atomically increments the version of each table in a single statement.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tables` | `string` | — |
+
+| Throws | When |
+|---|---|
+| `PDOException` | When the database cannot be written. |
 
 </details>
 
@@ -1108,13 +1873,17 @@ No-op when called with no tags, preventing accidental full-table deletes.
 
 #### `PdoQueryCacheDriver flush()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L159)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L212)
 
 ```php
 public function flush(): void
 ```
 
-Removes all entries from the cache table unconditionally.
+Removes every entry; versions are kept.
+
+| Throws | When |
+|---|---|
+| `PDOException` | When the database cannot be written. |
 
 </details>
 
@@ -1123,72 +1892,311 @@ Removes all entries from the cache table unconditionally.
 
 #### `PdoQueryCacheDriver prune()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L173)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L226)
 
 ```php
 public function prune(): int
 ```
 
-Deletes expired cache entries and returns the number of rows removed.
+Removes expired entries.
 
-Wire this into any scheduled task (e.g. daily cron via dashboard-kit-scheduler) to prevent unbounded table growth from naturally expiring entries that were never explicitly invalidated.
+**Returns:** `int` — Number of entries removed.
 
-**Returns:** `int` — Number of deleted rows.
+| Throws | When |
+|---|---|
+| `PDOException` | When the database cannot be written. |
 
 </details>
 
 <details>
-<summary><code>ensureTable()</code></summary>
+<summary><code>run()</code></summary>
 
-#### `PdoQueryCacheDriver ensureTable()`
+#### `PdoQueryCacheDriver run()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L192)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L249)
 
 ```php
-private function ensureTable(): void
+private function run(Closure $operation): mixed
 ```
 
-Creates or migrates the `_query_cache` table.
+Runs an operation, creating the tables and retrying once when one is missing.
 
-If the table is absent, it is created with the current schema. If the table exists but is missing the `tags` column (schema from the pre-tag-based version), it is dropped and recreated. Cache data is ephemeral, so the drop is safe.
+| Param | Type | Description |
+|---|---|---|
+| `$operation` | `Closure` | — |
+
+**Returns:** `T`
+
+| Throws | When |
+|---|---|
+| `PDOException` | When the operation fails for another reason, or fails again after creating the tables. |
+
+</details>
+
+<details>
+<summary><code>connection()</code></summary>
+
+#### `PdoQueryCacheDriver connection()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L271)
+
+```php
+private function connection(): PDO
+```
+
+Returns the dedicated connection, opening it on first use.
+
+**Returns:** `PDO`
+
+</details>
+
+<details>
+<summary><code>isMissingTable()</code></summary>
+
+#### `PdoQueryCacheDriver isMissingTable()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L289)
+
+```php
+private function isMissingTable(PDOException $e): bool
+```
+
+Returns true when the exception reports a missing table.
+
+| Param | Type | Description |
+|---|---|---|
+| `$e` | `PDOException` | Exception thrown by an operation. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>isMysql()</code></summary>
+
+#### `PdoQueryCacheDriver isMysql()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L301)
+
+```php
+private function isMysql(PDO $pdo): bool
+```
+
+Returns true for a MySQL or MariaDB connection.
+
+| Param | Type | Description |
+|---|---|---|
+| `$pdo` | `PDO` | Connection. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>createTables()</code></summary>
+
+#### `PdoQueryCacheDriver createTables()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L313)
+
+```php
+private function createTables(PDO $pdo): void
+```
+
+Creates both cache tables when absent.
+
+| Param | Type | Description |
+|---|---|---|
+| `$pdo` | `PDO` | Connection. |
+
+</details>
+
+<details>
+<summary><code>now()</code></summary>
+
+#### `PdoQueryCacheDriver now()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/Driver/PdoQueryCacheDriver.php#L361)
+
+```php
+private function now(): int
+```
+
+Returns the current Unix time from the clock.
+
+**Returns:** `int`
+
+</details>
+
+## `FetchSettings`
+
+*`@internal`*
+
+*final class* — `rafalmasiarek\DashboardKit\Cache\FetchSettings` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/FetchSettings.php#L22)
+
+Connection-level fetch attributes shared by CachingPdo with its statements.
+
+A statement served from cache shapes rows itself, so it needs the connection's default fetch mode and column-name case, which PDOStatement cannot read from its PDO. CachingPdo keeps this bag in sync on every setAttribute() call.
+
+| Property | Type | Visibility | Description |
+|---|---|---|---|
+| `$defaultFetchMode` | `int` | public | Fetch mode used when a fetch call passes PDO::FETCH_DEFAULT. |
+| `$columnCase` | `int` | public | Column-name case applied to associative keys (PDO::CASE_*). |
+
+| Method | Visibility | Returns | Summary |
+|---|---|---|---|
+| [`apply()`](#fetchsettings-apply) | public | `void` | Records an attribute change when it is one this bag tracks. |
+
+<details>
+<summary><code>apply()</code></summary>
+
+#### `FetchSettings apply()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/FetchSettings.php#L48)
+
+```php
+public function apply(int $attribute, mixed $value): void
+```
+
+Records an attribute change when it is one this bag tracks.
+
+| Param | Type | Description |
+|---|---|---|
+| `$attribute` | `int` | PDO::ATTR_* constant. |
+| `$value` | `mixed` | New attribute value. |
+
+</details>
+
+## `QueryCacheDriverFactory`
+
+*`@internal`*
+
+*final class* — `rafalmasiarek\DashboardKit\Cache\QueryCacheDriverFactory` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverFactory.php#L30)
+
+Builds the query cache driver selected by the `query_cache.driver` config key.
+
+Accepted values: 'null'       — caching disabled (default); 'pdo'        — PdoQueryCacheDriver on a dedicated, lazily opened connection; class-string — a QueryCacheDriverInterface implementation resolved from the container; Closure      — fn(ContainerInterface): QueryCacheDriverInterface.
+
+**Depends on:** `Closure`
+
+| Property | Type | Visibility | Description |
+|---|---|---|---|
+| `$driver` | `string\|Closure(ContainerInterface):` | private | QueryCacheDriverInterface |
+
+| Method | Visibility | Returns | Summary |
+|---|---|---|---|
+| [`__construct()`](#querycachedriverfactory-__construct) | public | — | Validates the configured driver selection. |
+| [`isNull()`](#querycachedriverfactory-isnull) | public | `bool` | Returns true when the selection disables caching. |
+| [`create()`](#querycachedriverfactory-create) | public | [`QueryCacheDriverInterface`](#querycachedriverinterface) | Builds the selected driver. |
+
+<details>
+<summary><code>__construct()</code></summary>
+
+#### `QueryCacheDriverFactory __construct()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverFactory.php#L48)
+
+```php
+public function __construct(mixed $driver)
+```
+
+Validates the configured driver selection.
+
+| Param | Type | Description |
+|---|---|---|
+| `$driver` | `mixed` | Value of `query_cache.driver`; null means the default. |
+
+| Throws | When |
+|---|---|
+| `InvalidArgumentException` | When the value is not 'null', 'pdo', an existing class or a Closure. |
+
+</details>
+
+<details>
+<summary><code>isNull()</code></summary>
+
+#### `QueryCacheDriverFactory isNull()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverFactory.php#L75)
+
+```php
+public function isNull(): bool
+```
+
+Returns true when the selection disables caching.
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>create()</code></summary>
+
+#### `QueryCacheDriverFactory create()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverFactory.php#L93)
+
+```php
+public function create(ContainerInterface $container, Closure $connection, ClockInterface $clock): QueryCacheDriverInterface
+```
+
+Builds the selected driver.
+
+| Param | Type | Description |
+|---|---|---|
+| `$container` | `ContainerInterface` | Container used to resolve class-string and Closure drivers. |
+| `$connection` | `Closure` | — |
+| `$clock` | [`ClockInterface`](#clockinterface) | Clock for the database-backed driver. |
+
+**Returns:** [`QueryCacheDriverInterface`](#querycachedriverinterface)
+
+| Throws | When |
+|---|---|
+| `InvalidArgumentException` | When a class-string or Closure does not yield a QueryCacheDriverInterface. |
 
 </details>
 
 ## `QueryCacheDriverInterface`
 
-*interface* — `rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L17)
+*`@api`*
 
-Contract for tag-based query result cache drivers.
+*interface* — `rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L32)
 
-Each SELECT result is stored under a key derived from the SQL and its bound parameters, tagged with the names of the tables the query reads. On any write to a table, the driver deletes every entry tagged with that table name — providing automatic, targeted cache invalidation without version counters.
+Storage contract for the transparent query cache, using per-table version counters.
+
+CachingStatement reads the current version of every table a SELECT touches before running it and embeds those versions in the cache key. Every write to a table bumps its version, so entries stored under older versions become unreachable: a result computed before a write can never be served after it, even when the read and the write race. Unreachable entries simply expire.
+
+Implementations must guarantee: - bump() increments atomically: concurrent bumps of one table never lose an increment; - versions never decrease, including across flush(); - state is shared by every process using the cache (web and CLI), or the driver is documented as per-process only; - no statement is ever executed on the application connection the cache serves: the cache's own queries would change connection state such as lastInsertId() between the application's statements.
+
+A driver may throw on storage failure; CachingStatement and CachingPdo then bypass the cache instead of failing the application query.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
-| [`get()`](#querycachedriverinterface-get) | public | `array<mixed>\|null` | Retrieves cached rows by key. Returns null on a cache miss (entry absent or expired). |
-| [`set()`](#querycachedriverinterface-set) | public | `void` | Stores a row set under the given key with the supplied tags and TTL. If an entry already exists for the key, it is overwritten. |
-| [`invalidate()`](#querycachedriverinterface-invalidate) | public | `void` | Deletes all cache entries tagged with any of the given table names. Called after every write (INSERT / UPDATE / DELETE / REPLACE) outside a transaction, and once per transaction on commit with the union of all tables written during that transaction. |
-| [`flush()`](#querycachedriverinterface-flush) | public | `void` | Removes all entries from the cache store unconditionally. Useful for admin panel "clear cache" actions or test teardown. |
+| [`get()`](#querycachedriverinterface-get) | public | `array<mixed>\|null` | Retrieves a cached result set by key. |
+| [`set()`](#querycachedriverinterface-set) | public | `void` | Stores a result set under the given key, overwriting any existing entry. |
+| [`versions()`](#querycachedriverinterface-versions) | public | `array<string, int>` | Returns the current version of each given table. |
+| [`bump()`](#querycachedriverinterface-bump) | public | `void` | Atomically increments the version of each given table. Called after every write outside a transaction, and once per transaction on commit with all tables written during it. |
+| [`flush()`](#querycachedriverinterface-flush) | public | `void` | Removes every cached entry; table versions are kept. |
+| [`prune()`](#querycachedriverinterface-prune) | public | `int` | Removes expired entries. |
 
 <details>
 <summary><code>get()</code></summary>
 
 #### `QueryCacheDriverInterface get()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L27)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L40)
 
 ```php
 public function get(string $key): ?array
 ```
 
-Retrieves cached rows by key.
-
-Returns null on a cache miss (entry absent or expired).
+Retrieves a cached result set by key.
 
 | Param | Type | Description |
 |---|---|---|
-| `$key` | `string` | Cache key produced by CachingStatement::buildKey(). |
+| `$key` | `string` | Cache key produced by CachingStatement. |
 
-**Returns:** `array<mixed>\|null` — Cached row set, or null on miss.
+**Returns:** `array<mixed>\|null` — Cached payload, or null when absent or expired.
 
 </details>
 
@@ -1197,43 +2205,61 @@ Returns null on a cache miss (entry absent or expired).
 
 #### `QueryCacheDriverInterface set()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L39)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L53)
 
 ```php
-public function set(string $key, array $rows, int $ttl, string $tags): void
+public function set(string $key, array $payload, int $ttl): void
 ```
 
-Stores a row set under the given key with the supplied tags and TTL.
-
-If an entry already exists for the key, it is overwritten.
+Stores a result set under the given key, overwriting any existing entry.
 
 | Param | Type | Description |
 |---|---|---|
 | `$key` | `string` | Cache key. |
-| `$rows` | `array<mixed>` | Row set returned by fetchAll(). |
+| `$payload` | `array<mixed>` | Result set in CachingStatement's canonical form. |
 | `$ttl` | `int` | Time-to-live in seconds. |
-| `$tags` | `string` | — |
 
 </details>
 
 <details>
-<summary><code>invalidate()</code></summary>
+<summary><code>versions()</code></summary>
 
-#### `QueryCacheDriverInterface invalidate()`
+#### `QueryCacheDriverInterface versions()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L50)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L64)
 
 ```php
-public function invalidate(string $tags): void
+public function versions(string $tables): array
 ```
 
-Deletes all cache entries tagged with any of the given table names.
-
-Called after every write (INSERT / UPDATE / DELETE / REPLACE) outside a transaction, and once per transaction on commit with the union of all tables written during that transaction.
+Returns the current version of each given table.
 
 | Param | Type | Description |
 |---|---|---|
-| `$tags` | `string` | — |
+| `$tables` | `string` | — |
+
+**Returns:** `array<string, int>` — Version per table; 0 for a table never written.
+
+</details>
+
+<details>
+<summary><code>bump()</code></summary>
+
+#### `QueryCacheDriverInterface bump()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L78)
+
+```php
+public function bump(string $tables): void
+```
+
+Atomically increments the version of each given table.
+
+Called after every write outside a transaction, and once per transaction on commit with all tables written during it.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tables` | `string` | — |
 
 </details>
 
@@ -1242,34 +2268,58 @@ Called after every write (INSERT / UPDATE / DELETE / REPLACE) outside a transact
 
 #### `QueryCacheDriverInterface flush()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L57)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L85)
 
 ```php
 public function flush(): void
 ```
 
-Removes all entries from the cache store unconditionally.
+Removes every cached entry; table versions are kept.
 
-Useful for admin panel "clear cache" actions or test teardown.
+</details>
+
+<details>
+<summary><code>prune()</code></summary>
+
+#### `QueryCacheDriverInterface prune()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/QueryCacheDriverInterface.php#L94)
+
+```php
+public function prune(): int
+```
+
+Removes expired entries.
+
+**Returns:** `int` — Number of entries removed.
 
 </details>
 
 ## `SqlTableExtractor`
 
-*final class* — `rafalmasiarek\DashboardKit\Cache\SqlTableExtractor` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L20)
+*final class* — `rafalmasiarek\DashboardKit\Cache\SqlTableExtractor` · [source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L23)
 
-Extracts table names and write intent from a SQL statement.
+Extracts table names, write intent and cacheability from a SQL statement.
 
-Tokenizer-based, no external dependencies. Handles SELECT/INSERT/UPDATE/DELETE/REPLACE including subqueries, JOIN qualifiers, comma-separated FROM lists, backtick-quoted identifiers, and qualified column references (table.column).
+Tokenizer-based, no external dependencies. The statement kind is decided by its leading keyword (or the main keyword after a WITH clause), never by keywords found later in the text, so `SELECT ... FOR UPDATE` or `INSERT ... ON DUPLICATE KEY UPDATE` are not misread.
 
-DDL statements (CREATE, ALTER, DROP, TRUNCATE, RENAME) are detected early and returned as non-write with an empty table list, preventing misidentification of DDL keywords inside column definitions as table names or write operations.
+Handles subqueries, JOIN qualifiers, comma-separated FROM lists, backtick-quoted and schema-qualified identifiers. DDL statements report the tables whose structure or contents they change, through a dedicated parser, so keywords inside column definitions (e.g. ON UPDATE CURRENT_TIMESTAMP) are never taken for table names.
 
 | Method | Visibility | Returns | Summary |
 |---|---|---|---|
-| [`extract()`](#sqltableextractor-extract) | public | `array{tables: list<string>, is_write: bool}` | Extract table names and write status from a SQL statement. Join qualifiers (LEFT, INNER, OUTER, etc.) that appear before JOIN are skipped naturally because they are not in TABLE_INTRO and are treated as no-ops by the outer scanner. Subqueries are handled transparently: the scanner processes all tokens linearly, so tables inside subqueries are found when their own FROM/JOIN keywords are reached. |
+| [`extract()`](#sqltableextractor-extract) | public | `array{tables: list<string>, is_write: bool, cacheable: bool}` | Extract table names, write intent and cacheability from a SQL statement. `is_write` means the statement changes the data or structure of the listed tables, so cached reads of those tables must be invalidated; it is true for INSERT/UPDATE/DELETE/REPLACE and for DDL. `cacheable` is true only for a plain SELECT over application tables whose result depends solely on stored data: no volatile functions, no locking reads, no SELECT ... INTO, no catalog tables. |
+| [`statementKeyword()`](#sqltableextractor-statementkeyword) | private | `array{string, list<string>}` | Determines the statement's main keyword and the CTE names it declares. For `WITH ... AS (...) <stmt>` the main keyword is the first top-level SELECT/INSERT/UPDATE/DELETE/REPLACE after the CTE definitions. |
+| [`isNonIntroUpdate()`](#sqltableextractor-isnonintroupdate) | private | `bool` | Returns true when UPDATE at $i is part of another clause rather than a table intro. Covers `ON DUPLICATE KEY UPDATE col = ...` and `SELECT ... FOR UPDATE`. |
+| [`isLockingRead()`](#sqltableextractor-islockingread) | private | `bool` | Returns true for locking reads (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE). |
+| [`usesVolatileExpression()`](#sqltableextractor-usesvolatileexpression) | private | `bool` | Returns true when the statement calls a time-, random- or session-dependent expression. |
+| [`ddlTables()`](#sqltableextractor-ddltables) | private | `list<string>` | Collects the tables whose structure or contents a DDL statement changes. Supports ALTER/DROP TABLE (incl. IF EXISTS, multi-table DROP and ALTER ... RENAME TO), DROP INDEX ... ON, TRUNCATE [TABLE] and RENAME TABLE a TO b[, c TO d]. CREATE yields none: it cannot change rows a cached read has seen (IF NOT EXISTS on an existing table is a no-op, and a new table has no cached entries), and idempotent CREATE TABLE IF NOT EXISTS runs on every boot, so invalidating on it would flush the cache per request. Other DDL (views, databases, triggers) yields none. |
+| [`collectRelation()`](#sqltableextractor-collectrelation) | private | `void` | Appends the relation at $i to $tables and advances $i past it, when it is one. |
+| [`skipIfExists()`](#sqltableextractor-skipifexists) | private | `void` | Advances $i past an optional IF [NOT] EXISTS clause. |
+| [`parseRelation()`](#sqltableextractor-parserelation) | private | `array{string\|null, string}\|null` | Parses a possibly schema-qualified, possibly backtick-quoted relation name. |
+| [`isSystemRelation()`](#sqltableextractor-issystemrelation) | private | `bool` | Returns true for server or SQLite catalog relations. |
 | [`stripLiterals()`](#sqltableextractor-stripliterals) | private | `string` | Replace single- and double-quoted string literals with empty placeholders. Prevents SQL keywords inside string values from being misread as table-intro keywords (e.g. a value like "FROM users" inside a LIKE clause). |
 | [`stripComments()`](#sqltableextractor-stripcomments) | private | `string` | Remove SQL line comments (--) and block comments (/* … * /). |
-| [`tokenize()`](#sqltableextractor-tokenize) | private | `list<string>` | Split the SQL into meaningful tokens. Matches (in priority order): 1. Backtick-quoted identifiers: `table_name` 2. Qualified references (col or tbl.col) — dot notation kept together so that `users.id` is one token and rejected by isIdentifier (dot present). 3. Parentheses and commas — structural delimiters. |
+| [`tokenize()`](#sqltableextractor-tokenize) | private | `list<string>` | Split the SQL into meaningful tokens. Matches (in priority order): 1. Optionally qualified names, each part bare or backtick-quoted: users, `users`, app.users, `app`.`users` — kept as one token so a qualified column reference (users.id) is rejected by isIdentifier (dot present). 2. Parentheses and commas — structural delimiters. |
 | [`unquote()`](#sqltableextractor-unquote) | private | `string` | Strip surrounding backticks from a token. |
 | [`isIdentifier()`](#sqltableextractor-isidentifier) | private | `bool` | Return true when the (already unquoted) token is a valid table or alias name. Rejects SQL reserved words and qualified references (tokens containing a dot, which are column references like users.id). |
 
@@ -1278,21 +2328,220 @@ DDL statements (CREATE, ALTER, DROP, TRUNCATE, RENAME) are detected early and re
 
 #### `SqlTableExtractor extract()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L73)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L121)
 
 ```php
 public function extract(string $sql): array
 ```
 
-Extract table names and write status from a SQL statement.
+Extract table names, write intent and cacheability from a SQL statement.
 
-Join qualifiers (LEFT, INNER, OUTER, etc.) that appear before JOIN are skipped naturally because they are not in TABLE_INTRO and are treated as no-ops by the outer scanner. Subqueries are handled transparently: the scanner processes all tokens linearly, so tables inside subqueries are found when their own FROM/JOIN keywords are reached.
+`is_write` means the statement changes the data or structure of the listed tables, so cached reads of those tables must be invalidated; it is true for INSERT/UPDATE/DELETE/REPLACE and for DDL. `cacheable` is true only for a plain SELECT over application tables whose result depends solely on stored data: no volatile functions, no locking reads, no SELECT ... INTO, no catalog tables.
 
 | Param | Type | Description |
 |---|---|---|
 | `$sql` | `string` | Raw SQL, may contain ? or :name placeholders. |
 
-**Returns:** `array{tables: list<string>, is_write: bool}`
+**Returns:** `array{tables: list<string>, is_write: bool, cacheable: bool}`
+
+</details>
+
+<details>
+<summary><code>statementKeyword()</code></summary>
+
+#### `SqlTableExtractor statementKeyword()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L217)
+
+```php
+private function statementKeyword(array $tokens, array $upper): array
+```
+
+Determines the statement's main keyword and the CTE names it declares.
+
+For `WITH ... AS (...) <stmt>` the main keyword is the first top-level SELECT/INSERT/UPDATE/DELETE/REPLACE after the CTE definitions.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tokens` | `list<string>` | Statement tokens. |
+| `$upper` | `list<string>` | Upper-cased tokens. |
+
+**Returns:** `array{string, list<string>}` — Main keyword (upper case, '' when none) and lower-cased CTE names.
+
+</details>
+
+<details>
+<summary><code>isNonIntroUpdate()</code></summary>
+
+#### `SqlTableExtractor isNonIntroUpdate()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L276)
+
+```php
+private function isNonIntroUpdate(array $upper, int $i): bool
+```
+
+Returns true when UPDATE at $i is part of another clause rather than a table intro.
+
+Covers `ON DUPLICATE KEY UPDATE col = ...` and `SELECT ... FOR UPDATE`.
+
+| Param | Type | Description |
+|---|---|---|
+| `$upper` | `list<string>` | Upper-cased tokens. |
+| `$i` | `int` | Index of the token being examined. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>isLockingRead()</code></summary>
+
+#### `SqlTableExtractor isLockingRead()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L290)
+
+```php
+private function isLockingRead(array $upper): bool
+```
+
+Returns true for locking reads (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE).
+
+| Param | Type | Description |
+|---|---|---|
+| `$upper` | `list<string>` | Upper-cased tokens. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>usesVolatileExpression()</code></summary>
+
+#### `SqlTableExtractor usesVolatileExpression()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L312)
+
+```php
+private function usesVolatileExpression(array $tokens, array $upper): bool
+```
+
+Returns true when the statement calls a time-, random- or session-dependent expression.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tokens` | `list<string>` | Statement tokens. |
+| `$upper` | `list<string>` | Upper-cased tokens. |
+
+**Returns:** `bool`
+
+</details>
+
+<details>
+<summary><code>ddlTables()</code></summary>
+
+#### `SqlTableExtractor ddlTables()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L344)
+
+```php
+private function ddlTables(array $tokens, array $upper): array
+```
+
+Collects the tables whose structure or contents a DDL statement changes.
+
+Supports ALTER/DROP TABLE (incl. IF EXISTS, multi-table DROP and ALTER ... RENAME TO), DROP INDEX ... ON, TRUNCATE [TABLE] and RENAME TABLE a TO b[, c TO d]. CREATE yields none: it cannot change rows a cached read has seen (IF NOT EXISTS on an existing table is a no-op, and a new table has no cached entries), and idempotent CREATE TABLE IF NOT EXISTS runs on every boot, so invalidating on it would flush the cache per request. Other DDL (views, databases, triggers) yields none.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tokens` | `list<string>` | Statement tokens. |
+| `$upper` | `list<string>` | Upper-cased tokens. |
+
+**Returns:** `list<string>` — Lower-cased table names.
+
+</details>
+
+<details>
+<summary><code>collectRelation()</code></summary>
+
+#### `SqlTableExtractor collectRelation()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L435)
+
+```php
+private function collectRelation(array $tokens, int $i, array $tables): void
+```
+
+Appends the relation at $i to $tables and advances $i past it, when it is one.
+
+| Param | Type | Description |
+|---|---|---|
+| `$tokens` | `list<string>` | Statement tokens. |
+| `$i` | `int` | Current index, advanced on success. |
+| `$tables` | `list<string>` | Collected table names. |
+
+</details>
+
+<details>
+<summary><code>skipIfExists()</code></summary>
+
+#### `SqlTableExtractor skipIfExists()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L454)
+
+```php
+private function skipIfExists(array $upper, int $i): void
+```
+
+Advances $i past an optional IF [NOT] EXISTS clause.
+
+| Param | Type | Description |
+|---|---|---|
+| `$upper` | `list<string>` | Upper-cased tokens. |
+| `$i` | `int` | Current index, advanced past the clause. |
+
+</details>
+
+<details>
+<summary><code>parseRelation()</code></summary>
+
+#### `SqlTableExtractor parseRelation()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L477)
+
+```php
+private function parseRelation(string $token): ?array
+```
+
+Parses a possibly schema-qualified, possibly backtick-quoted relation name.
+
+| Param | Type | Description |
+|---|---|---|
+| `$token` | `string` | Single token, e.g. `users`, app.users or `app`.`users`. |
+
+**Returns:** `array{string\|null, string}\|null` — Lower-cased schema (null when absent) and table name, or null when the token is not a relation name.
+
+</details>
+
+<details>
+<summary><code>isSystemRelation()</code></summary>
+
+#### `SqlTableExtractor isSystemRelation()`
+
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L504)
+
+```php
+private function isSystemRelation(?string $schema, string $name): bool
+```
+
+Returns true for server or SQLite catalog relations.
+
+| Param | Type | Description |
+|---|---|---|
+| `$schema` | `string\|null` | Lower-cased schema, or null when unqualified. |
+| `$name` | `string` | Lower-cased table name. |
+
+**Returns:** `bool`
 
 </details>
 
@@ -1301,7 +2550,7 @@ Join qualifiers (LEFT, INNER, OUTER, etc.) that appear before JOIN are skipped n
 
 #### `SqlTableExtractor stripLiterals()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L162)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L519)
 
 ```php
 private function stripLiterals(string $sql): string
@@ -1324,7 +2573,7 @@ Prevents SQL keywords inside string values from being misread as table-intro key
 
 #### `SqlTableExtractor stripComments()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L175)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L532)
 
 ```php
 private function stripComments(string $sql): string
@@ -1345,7 +2594,7 @@ Remove SQL line comments (--) and block comments (/* … * /).
 
 #### `SqlTableExtractor tokenize()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L194)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L551)
 
 ```php
 private function tokenize(string $sql): array
@@ -1353,7 +2602,7 @@ private function tokenize(string $sql): array
 
 Split the SQL into meaningful tokens.
 
-Matches (in priority order): 1. Backtick-quoted identifiers: `table_name` 2. Qualified references (col or tbl.col) — dot notation kept together so that `users.id` is one token and rejected by isIdentifier (dot present). 3. Parentheses and commas — structural delimiters.
+Matches (in priority order): 1. Optionally qualified names, each part bare or backtick-quoted: users, `users`, app.users, `app`.`users` — kept as one token so a qualified column reference (users.id) is rejected by isIdentifier (dot present). 2. Parentheses and commas — structural delimiters.
 
 | Param | Type | Description |
 |---|---|---|
@@ -1368,7 +2617,7 @@ Matches (in priority order): 1. Backtick-quoted identifiers: `table_name` 2. Qua
 
 #### `SqlTableExtractor unquote()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L211)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L566)
 
 ```php
 private function unquote(string $token): string
@@ -1389,7 +2638,7 @@ Strip surrounding backticks from a token.
 
 #### `SqlTableExtractor isIdentifier()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L227)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Cache/SqlTableExtractor.php#L582)
 
 ```php
 private function isIdentifier(string $name): bool
@@ -1413,14 +2662,14 @@ Rejects SQL reserved words and qualified references (tokens containing a dot, wh
 
 Shared mutable transaction state passed between CachingPdo and CachingStatement.
 
-Acts as a coordination bag: CachingPdo sets $active on begin/commit/rollback; CachingStatement reads $active to decide whether to skip the cache and appends to $dirtyTables instead of bumping immediately. CachingPdo flushes accumulated dirty tables to TableVersionTracker on commit and discards them on rollback.
+Acts as a coordination bag: CachingPdo sets $active on begin/commit/rollback; CachingStatement reads $active to decide whether to skip the cache and appends to $dirtyTables instead of bumping immediately. CachingPdo flushes accumulated dirty tables to the cache driver's bump() on commit and discards them on rollback.
 
 Passed by object handle so mutations in CachingPdo are immediately visible in every CachingStatement prepared from the same connection.
 
 | Property | Type | Visibility | Description |
 |---|---|---|---|
 | `$active` | `bool` | public | Whether a PDO transaction is currently active. |
-| `$dirtyTables` | `list<string>` | public | Tables touched by writes during the active transaction. Accumulated by CachingStatement and CachingPdo::exec() during a transaction. Flushed to TableVersionTracker on commit; discarded on rollback. |
+| `$dirtyTables` | `list<string>` | public | Tables touched by writes during the active transaction. Accumulated by CachingStatement and CachingPdo::exec() during a transaction. Bumped through the cache driver on commit; discarded on rollback. |
 
 ## `AuthController`
 
@@ -2238,7 +3487,7 @@ Usage: Dashboard::create(__DIR__ . '/../', ['app_name' => 'My App'])->run();
 | [`normalizeUserFields()`](#dashboard-normalizeuserfields) | private static | `array<string, array{label: string, type: string, max: int, required: bool, options: array<string, string>}>` | Normalises the user_fields config array to a consistent shape. Each field entry is resolved to: label (string) type (string, default 'text') max (int, default 255) required (bool, default false) options (array<string,string>, only for type='select') A plain string value is treated as the label with all defaults applied. |
 | [`buildContainer()`](#dashboard-buildcontainer) | private static | `Container` | Builds and populates the DI container. |
 | [`initModuleSchemas()`](#dashboard-initmoduleschemas) | private static | `void` | Syncs all module schemas against the live database via SchemaStateManager. Processes module schemas from both public and admin registries, plus any top-level 'schema' key defined in $config (tables that do not belong to any module — stored under the pseudo-slug '_bootstrap'). Runs before route registration so all tables are guaranteed to exist on the first request. Uses a hash-based state table (_schema_state) to skip tables whose schema has not changed — no INFORMATION_SCHEMA queries on the happy path. 'schema_defaults.timestamps'/'schema_defaults.soft_deletes' in $config set this app's own default for every table that doesn't declare its own 'timestamps'/'soft_deletes' key — both default to false, unchanged from today's behavior, unless this app's config opts in. Deliberately a separate top-level key from 'schema' (reserved for the top-level standalone-table definitions handled below) to avoid colliding with it. |
-| [`runSeeds()`](#dashboard-runseeds) | private static | `void` | Runs declarative seed definitions from the 'seed' config key. Seeds are idempotent — each row is skipped when a matching record already exists. Runs after schema sync so all target tables are guaranteed to exist. Uses the raw PDO connection to avoid boot-time interactions with CachingPdo. |
+| [`runSeeds()`](#dashboard-runseeds) | private static | `void` | Runs declarative seed definitions from the 'seed' config key. Seeds are idempotent — each row is skipped when a matching record already exists. Runs after schema sync so all target tables are guaranteed to exist. Runs through the application connection, so inserted rows bump the cache versions of their tables like any other write. |
 | [`registerRoutes()`](#dashboard-registerroutes) | private static | `void` | Registers all routes: auth, root redirect, module pages and API endpoints. Routes are placed under the dashboard prefix group (config: dashboard.prefix). The inner admin group uses a separate prefix (config: dashboard.admin_prefix). Public-facing routes (modules with auth_required: false) are also inside the dashboard prefix group, consistent with the overall URL structure. |
 | [`registerErrorHandlers()`](#dashboard-registererrorhandlers) | private static | `void` | Registers error handlers: Whoops for dev mode, Twig error templates for production. Template lookup hierarchy (Symfony-style): errors/404.twig → errors/4xx.twig → errors/error.twig All exceptions are logged to the error channel before rendering. |
 | [`addRoutesMap()`](#dashboard-addroutesmap) | private static | `void` | Registers multiple named routes for a single module. Use the routes key for modules that need full CRUD (list, new, edit, delete) instead of a single render/handle pair. Route definition format: 'METHOD /path' => callable Handler signature: (ServerRequestInterface, ResponseInterface, array $args, Twig, PDO, ContainerInterface): ResponseInterface The $module array must have 'slug' (used as the route prefix) and 'routes'. Callers decide the target group: admin modules call this on the admin group, module settings call this on the /settings group — the method is group-agnostic. Auth and CSRF are applied at the group level, not per-route. |
@@ -2470,7 +3719,7 @@ Builds and populates the DI container.
 
 #### `Dashboard initModuleSchemas()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L875)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L882)
 
 ```php
 private static function initModuleSchemas(ContainerInterface $container, array $config): void
@@ -2496,7 +3745,7 @@ Runs before route registration so all tables are guaranteed to exist on the firs
 
 #### `Dashboard runSeeds()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L947)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L955)
 
 ```php
 private static function runSeeds(ContainerInterface $container, array $config): void
@@ -2506,7 +3755,7 @@ Runs declarative seed definitions from the 'seed' config key.
 
 Seeds are idempotent — each row is skipped when a matching record already exists. Runs after schema sync so all target tables are guaranteed to exist.
 
-Uses the raw PDO connection to avoid boot-time interactions with CachingPdo.
+Runs through the application connection, so inserted rows bump the cache versions of their tables like any other write.
 
 | Param | Type | Description |
 |---|---|---|
@@ -2520,7 +3769,7 @@ Uses the raw PDO connection to avoid boot-time interactions with CachingPdo.
 
 #### `Dashboard registerRoutes()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L972)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L980)
 
 ```php
 private static function registerRoutes(App $app, ContainerInterface $container, array $config): void
@@ -2543,7 +3792,7 @@ Routes are placed under the dashboard prefix group (config: dashboard.prefix). T
 
 #### `Dashboard registerErrorHandlers()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L1168)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L1176)
 
 ```php
 private static function registerErrorHandlers(App $app, ContainerInterface $container, bool $isDev): void
@@ -2568,7 +3817,7 @@ All exceptions are logged to the error channel before rendering.
 
 #### `Dashboard addRoutesMap()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L1246)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L1254)
 
 ```php
 private static function addRoutesMap(mixed $target, array $module, ContainerInterface $container): void
@@ -2599,7 +3848,7 @@ Auth and CSRF are applied at the group level, not per-route.
 
 #### `Dashboard addModuleRoute()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L1275)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Dashboard.php#L1283)
 
 ```php
 private static function addModuleRoute(mixed $target, array $module, ContainerInterface $container): void
@@ -8638,7 +9887,7 @@ Columns are never dropped or modified — only added. New NOT NULL columns added
 | [`forAlter()`](#schemastatemanager-foralter) | private | `string` | Adapts a column DDL fragment for use in ALTER TABLE ADD COLUMN. SQLite rejects a non-constant default (CURRENT_TIMESTAMP included) on ADD COLUMN, even though the exact same default is accepted on CREATE TABLE — "Cannot add a column with non-constant default". Substituted with a literal snapshot of now, so the backfill succeeds; the column's default for any future INSERT on SQLite is this same frozen literal, a known, narrower version of the "no ON UPDATE equivalent on SQLite" limitation already documented on ModuleSchemaBuilder. MySQL accepts CURRENT_TIMESTAMP on ADD COLUMN natively and is left untouched. |
 | [`collectTables()`](#schemastatemanager-collecttables) | private | `array<string, array{definition: array<string, mixed>, module: string}>` | Flattens all module schema definitions into a single table map. |
 | [`loadStoredHashes()`](#schemastatemanager-loadstoredhashes) | private | `array<string, string>` | Loads stored hashes for all given table names in a single query. |
-| [`ensureSystemTables()`](#schemastatemanager-ensuresystemtables) | private | `void` | Creates all system tables required by the dashboard infrastructure. Tables created (all prefixed with underscore to avoid collisions): _schema_state — hash + column count per module table; drives the schema sync fast path. _table_version — monotonic write counter per table; used by TableVersionTracker for version-keyed cache invalidation. _query_cache — serialized query results with TTL; used by QueryCacheStore. |
+| [`ensureSystemTables()`](#schemastatemanager-ensuresystemtables) | private | `void` | Creates the schema-state system table. _schema_state — hash + column count per module table; drives the schema sync fast path. Query cache storage is owned by the cache driver (see PdoQueryCacheDriver), not created here, so applications without a database-backed cache get no cache tables. |
 | [`upsertState()`](#schemastatemanager-upsertstate) | private | `void` | Inserts or updates the state record for one table. |
 
 <details>
@@ -8646,7 +9895,7 @@ Columns are never dropped or modified — only added. New NOT NULL columns added
 
 #### `SchemaStateManager __construct()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L43)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L42)
 
 ```php
 public function __construct(PDO $pdo, ModuleSchemaBuilder $builder, SchemaInspector $inspector, string $tablePrefix, ?ClockInterface $clock)
@@ -8657,7 +9906,7 @@ public function __construct(PDO $pdo, ModuleSchemaBuilder $builder, SchemaInspec
 | `$pdo` | `PDO` | Active database connection. |
 | `$builder` | [`ModuleSchemaBuilder`](#moduleschemabuilder) | Builds DDL statements from declarative arrays. |
 | `$inspector` | [`SchemaInspector`](#schemainspector) | Reads actual column lists from the live schema. |
-| `$tablePrefix` | `string` | Optional prefix applied to every module table name. System tables (_schema_state, _table_version, _query_cache) are never prefixed. |
+| `$tablePrefix` | `string` | Optional prefix applied to every module table name. The _schema_state system table is never prefixed. |
 | `$clock` | `ClockInterface\|null` | Clock for the SQLite ALTER-backfill literal below. Defaults to SystemClock. |
 
 </details>
@@ -8667,7 +9916,7 @@ public function __construct(PDO $pdo, ModuleSchemaBuilder $builder, SchemaInspec
 
 #### `SchemaStateManager sync()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L58)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L57)
 
 ```php
 public function sync(array $modules): void
@@ -8686,7 +9935,7 @@ Syncs all module schemas against the live database.
 
 #### `SchemaStateManager forAlter()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L116)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L115)
 
 ```php
 private function forAlter(string $colDdl, string $driver): string
@@ -8710,7 +9959,7 @@ SQLite rejects a non-constant default (CURRENT_TIMESTAMP included) on ADD COLUMN
 
 #### `SchemaStateManager collectTables()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L133)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L132)
 
 ```php
 private function collectTables(array $modules): array
@@ -8731,7 +9980,7 @@ Flattens all module schema definitions into a single table map.
 
 #### `SchemaStateManager loadStoredHashes()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L155)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L154)
 
 ```php
 private function loadStoredHashes(array $tableNames): array
@@ -8752,15 +10001,17 @@ Loads stored hashes for all given table names in a single query.
 
 #### `SchemaStateManager ensureSystemTables()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L177)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L175)
 
 ```php
 private function ensureSystemTables(string $driver): void
 ```
 
-Creates all system tables required by the dashboard infrastructure.
+Creates the schema-state system table.
 
-Tables created (all prefixed with underscore to avoid collisions): _schema_state  — hash + column count per module table; drives the schema sync fast path. _table_version — monotonic write counter per table; used by TableVersionTracker for version-keyed cache invalidation. _query_cache   — serialized query results with TTL; used by QueryCacheStore.
+_schema_state — hash + column count per module table; drives the schema sync fast path.
+
+Query cache storage is owned by the cache driver (see PdoQueryCacheDriver), not created here, so applications without a database-backed cache get no cache tables.
 
 | Param | Type | Description |
 |---|---|---|
@@ -8773,7 +10024,7 @@ Tables created (all prefixed with underscore to avoid collisions): _schema_state
 
 #### `SchemaStateManager upsertState()`
 
-[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L254)
+[source](https://github.com/rafalmasiarek/php-dashboard-kit/blob/main/src/Schema/SchemaStateManager.php#L212)
 
 ```php
 private function upsertState(string $table, string $module, string $hash, int $count, string $driver): void
