@@ -1,5 +1,13 @@
 # Changelog
 
+## [7.1.0](https://github.com/rafalmasiarek/php-dashboard-kit/compare/v7.0.0...v7.1.0) (2026-12-31)
+
+
+### Features
+
+* **http:** tag errors logged by SafeErrorHandler with their origin and status ([292a247](https://github.com/rafalmasiarek/php-dashboard-kit/commit/292a2476e6dbf52e1be1177678e91fc656e89b31))
+* tag SafeErrorHandler log entries with their origin and status ([c304771](https://github.com/rafalmasiarek/php-dashboard-kit/commit/c304771cccb69cde6fcc9bac918143162b2ee07c))
+
 ## [7.0.0](https://github.com/rafalmasiarek/php-dashboard-kit/compare/v6.1.1...v7.0.0) (2026-12-31)
 
 
