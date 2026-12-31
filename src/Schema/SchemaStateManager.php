@@ -35,8 +35,7 @@ final class SchemaStateManager
      * @param ModuleSchemaBuilder $builder     Builds DDL statements from declarative arrays.
      * @param SchemaInspector     $inspector   Reads actual column lists from the live schema.
      * @param string              $tablePrefix Optional prefix applied to every module table name.
-     *                                         System tables (_schema_state, _table_version, _query_cache)
-     *                                         are never prefixed.
+     *                                         The _schema_state system table is never prefixed.
      * @param ClockInterface|null $clock       Clock for the SQLite ALTER-backfill literal below.
      *                                         Defaults to SystemClock.
      */
@@ -164,13 +163,12 @@ final class SchemaStateManager
     }
 
     /**
-     * Creates all system tables required by the dashboard infrastructure.
+     * Creates the schema-state system table.
      *
-     * Tables created (all prefixed with underscore to avoid collisions):
-     *   _schema_state  — hash + column count per module table; drives the schema sync fast path.
-     *   _table_version — monotonic write counter per table; used by TableVersionTracker for
-     *                    version-keyed cache invalidation.
-     *   _query_cache   — serialized query results with TTL; used by QueryCacheStore.
+     *   _schema_state — hash + column count per module table; drives the schema sync fast path.
+     *
+     * Query cache storage is owned by the cache driver (see PdoQueryCacheDriver), not
+     * created here, so applications without a database-backed cache get no cache tables.
      *
      * @param string $driver PDO driver name ('mysql' or 'sqlite').
      */
@@ -188,27 +186,6 @@ final class SchemaStateManager
                     PRIMARY KEY (`table_name`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
             );
-
-            $this->pdo->exec(
-                "CREATE TABLE IF NOT EXISTS `_table_version` (
-                    `table_name` VARCHAR(64)      NOT NULL,
-                    `version`    BIGINT UNSIGNED   NOT NULL DEFAULT 0,
-                    `updated_at` DATETIME          NOT NULL DEFAULT CURRENT_TIMESTAMP
-                                                   ON UPDATE CURRENT_TIMESTAMP,
-                    PRIMARY KEY (`table_name`)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-            );
-
-            $this->pdo->exec(
-                "CREATE TABLE IF NOT EXISTS `_query_cache` (
-                    `cache_key`  VARCHAR(128) NOT NULL,
-                    `payload`    MEDIUMTEXT   NOT NULL,
-                    `expires_at` DATETIME     NOT NULL,
-                    `created_at` DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (`cache_key`),
-                    INDEX `idx_expires_at` (`expires_at`)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-            );
         } else {
             $this->pdo->exec(
                 "CREATE TABLE IF NOT EXISTS `_schema_state` (
@@ -218,25 +195,6 @@ final class SchemaStateManager
                     `column_count` INTEGER NOT NULL,
                     `synced_at`    TEXT    NOT NULL DEFAULT (datetime('now')),
                     PRIMARY KEY (`table_name`)
-                )"
-            );
-
-            $this->pdo->exec(
-                "CREATE TABLE IF NOT EXISTS `_table_version` (
-                    `table_name` TEXT    NOT NULL,
-                    `version`    INTEGER NOT NULL DEFAULT 0,
-                    `updated_at` TEXT    NOT NULL DEFAULT (datetime('now')),
-                    PRIMARY KEY (`table_name`)
-                )"
-            );
-
-            $this->pdo->exec(
-                "CREATE TABLE IF NOT EXISTS `_query_cache` (
-                    `cache_key`  TEXT NOT NULL,
-                    `payload`    TEXT NOT NULL,
-                    `expires_at` TEXT NOT NULL,
-                    `created_at` TEXT NOT NULL DEFAULT (datetime('now')),
-                    PRIMARY KEY (`cache_key`)
                 )"
             );
         }

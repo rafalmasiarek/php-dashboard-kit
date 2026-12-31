@@ -4,91 +4,153 @@ declare(strict_types=1);
 
 namespace rafalmasiarek\DashboardKit\Cache\Driver;
 
+use Psr\Clock\ClockInterface;
 use rafalmasiarek\DashboardKit\Cache\QueryCacheDriverInterface;
+use rafalmasiarek\DashboardKit\Utils\SystemClock;
 
 /**
- * In-memory per-request query cache driver backed by a plain PHP array.
+ * In-memory cache driver scoped to the current process.
  *
- * Entries exist only for the lifetime of the current request and are never
- * persisted. Useful for tests, for reducing repeated identical queries within
- * a single request when a persistent cache backend is unavailable, or as a
- * first-level cache in front of a slower driver.
+ * Entries and versions vanish when the process ends and are not shared with
+ * other processes, so a write in another process does not invalidate this one.
+ * Suitable for tests and single-process CLI tools only.
  *
- * @package rafalmasiarek\DashboardKit\Cache
+ * @api
+ *
+ * @package rafalmasiarek\DashboardKit\Cache\Driver
  */
 final class ArrayQueryCacheDriver implements QueryCacheDriverInterface
 {
     /**
-     * Internal store keyed by cache key.
+     * Stored entries keyed by cache key.
      *
-     * Each entry: ['rows' => list<mixed>, 'tags' => list<string>, 'expires_at' => int]
-     *
-     * @var array<string, array{rows: array<mixed>, tags: list<string>, expires_at: int}>
+     * @var array<string, array{payload: array<mixed>, expires_at: int}>
      */
-    private array $store = [];
+    private array $entries = [];
 
     /**
-     * Returns cached rows if the entry exists and has not expired.
+     * Version per table name.
      *
-     * @param  string          $key Cache key.
-     * @return array<mixed>|null Cached row set, or null on miss or expiry.
+     * @var array<string, int>
+     */
+    private array $versions = [];
+
+    /**
+     * Clock deciding expiry.
+     *
+     * @var ClockInterface
+     */
+    private ClockInterface $clock;
+
+    /**
+     * @param ClockInterface|null $clock Clock deciding expiry. Defaults to SystemClock.
+     */
+    public function __construct(?ClockInterface $clock = null)
+    {
+        $this->clock = $clock ?? new SystemClock();
+    }
+
+    /**
+     * Retrieves a non-expired entry.
+     *
+     * @param string $key Cache key.
+     *
+     * @return array<mixed>|null
      */
     public function get(string $key): ?array
     {
-        $entry = $this->store[$key] ?? null;
+        $entry = $this->entries[$key] ?? null;
 
-        if ($entry === null || time() >= $entry['expires_at']) {
+        if ($entry === null || $this->now() >= $entry['expires_at']) {
             return null;
         }
 
-        return $entry['rows'];
+        return $entry['payload'];
     }
 
     /**
-     * Stores a row set with the given tags and TTL.
+     * Stores an entry.
      *
-     * @param string       $key  Cache key.
-     * @param array<mixed> $rows Row set to cache.
-     * @param int          $ttl  Time-to-live in seconds.
-     * @param string       ...$tags Table names read by the cached query.
+     * @param string       $key     Cache key.
+     * @param array<mixed> $payload Result set.
+     * @param int          $ttl     Time-to-live in seconds.
+     *
+     * @return void
      */
-    public function set(string $key, array $rows, int $ttl, string ...$tags): void
+    public function set(string $key, array $payload, int $ttl): void
     {
-        $this->store[$key] = [
-            'rows'       => $rows,
-            'tags'       => array_values($tags),
-            'expires_at' => time() + $ttl,
-        ];
+        $this->entries[$key] = ['payload' => $payload, 'expires_at' => $this->now() + $ttl];
     }
 
     /**
-     * Removes all entries whose tag set intersects with the given table names.
+     * Returns the version of each table.
      *
-     * @param string ...$tags Table names to invalidate.
+     * @since 6.1.1
+     *
+     * @param string ...$tables Table names.
+     *
+     * @return array<string, int>
      */
-    public function invalidate(string ...$tags): void
+    public function versions(string ...$tables): array
     {
-        if ($tags === []) {
-            return;
+        $versions = [];
+        foreach ($tables as $table) {
+            $versions[$table] = $this->versions[$table] ?? 0;
         }
 
-        $tagSet = array_flip($tags);
+        return $versions;
+    }
 
-        foreach ($this->store as $key => $entry) {
-            foreach ($entry['tags'] as $entryTag) {
-                if (isset($tagSet[$entryTag])) {
-                    unset($this->store[$key]);
-                    break;
-                }
-            }
+    /**
+     * Increments the version of each table.
+     *
+     * @since 6.1.1
+     *
+     * @param string ...$tables Table names.
+     *
+     * @return void
+     */
+    public function bump(string ...$tables): void
+    {
+        foreach (array_unique($tables) as $table) {
+            $this->versions[$table] = ($this->versions[$table] ?? 0) + 1;
         }
     }
 
     /**
-     * Removes all entries from the in-memory store.
+     * Removes every entry; versions are kept.
+     *
+     * @return void
      */
     public function flush(): void
     {
-        $this->store = [];
+        $this->entries = [];
+    }
+
+    /**
+     * Removes expired entries.
+     *
+     * @since 6.1.1
+     *
+     * @return int Number of entries removed.
+     */
+    public function prune(): int
+    {
+        $now    = $this->now();
+        $before = count($this->entries);
+
+        $this->entries = array_filter($this->entries, static fn(array $entry): bool => $entry['expires_at'] > $now);
+
+        return $before - count($this->entries);
+    }
+
+    /**
+     * Returns the current Unix time from the clock.
+     *
+     * @return int
+     */
+    private function now(): int
+    {
+        return $this->clock->now()->getTimestamp();
     }
 }

@@ -8,19 +8,17 @@ use PDO;
 use PDOStatement;
 
 /**
- * PDO subclass that caches SELECT query results with tag-based invalidation.
+ * PDO subclass that caches SELECT query results with version-based invalidation.
  *
  * Drop-in replacement for PDO: type-compatible (extends PDO), registered
  * as PDO::class in the DI container. All prepared statements automatically
  * become CachingStatement instances via PDO::ATTR_STATEMENT_CLASS.
  *
- * exec() is overridden to invalidate tagged cache entries after data-modifying
- * statements that bypass prepare/execute (e.g. raw INSERT/UPDATE/DELETE strings).
+ * exec() and query() are overridden so statements that bypass prepare/execute
+ * still bump the versions of the tables they write.
  *
- * The backing driver must be constructed against a separate raw PDO connection
- * ('pdo.raw' in the container) to avoid a circular dependency — the driver itself
- * queries _query_cache, which is already excluded from caching in CachingStatement
- * (SYSTEM_TABLES).
+ * The driver must never execute statements on this connection (see
+ * QueryCacheDriverInterface): a database-backed driver needs a dedicated one.
  *
  * @package rafalmasiarek\DashboardKit\Cache
  */
@@ -52,7 +50,7 @@ class CachingPdo extends PDO
      * @param string                    $username   Database user.
      * @param string                    $password   Database password.
      * @param array<int, mixed>         $options    PDO driver options.
-     * @param QueryCacheDriverInterface $driver     Tag-based cache driver (must use raw PDO internally).
+     * @param QueryCacheDriverInterface $driver     Cache driver; must not use this connection.
      * @param int                       $defaultTtl Default cache TTL in seconds. Default: 300.
      * @param string                    $tablePrefix Optional prefix prepended by table(). Default: ''.
      */
@@ -149,14 +147,14 @@ class CachingPdo extends PDO
     }
 
     /**
-     * Executes a raw SQL statement and invalidates cache entries for write statements.
+     * Executes a raw SQL statement and bumps the versions of the tables it writes.
      *
      * DDL statements that change existing tables (ALTER, DROP, TRUNCATE, RENAME)
-     * invalidate them like data writes; CREATE never invalidates.
+     * bump them like data writes; CREATE never does.
      *
      * When a transaction is active, dirty table names are accumulated in
-     * TransactionState rather than invalidated immediately; CachingPdo::commit()
-     * flushes them once the transaction is durably written.
+     * TransactionState rather than bumped immediately; CachingPdo::commit()
+     * bumps them once the transaction is durably written.
      *
      * @param  string    $statement SQL to execute.
      * @return int|false Number of affected rows, or false on failure.
@@ -171,7 +169,7 @@ class CachingPdo extends PDO
                 if ($this->txState->active) {
                     array_push($this->txState->dirtyTables, ...$info['tables']);
                 } else {
-                    $this->driver->invalidate(...$info['tables']);
+                    CachingStatement::bumpSafely($this->driver, $info['tables']);
                 }
             }
         }
@@ -199,10 +197,10 @@ class CachingPdo extends PDO
     }
 
     /**
-     * Commits the active transaction and invalidates cache entries for all tables written during it.
+     * Commits the active transaction and bumps the versions of all tables written during it.
      *
-     * Invalidation is deferred until commit so that concurrent readers only see the
-     * cache purge after the transaction is durably written, not mid-flight.
+     * The bump is deferred until commit: a reader that reads versions before the
+     * commit stores its result under versions the bump then supersedes.
      *
      * @return bool
      */
@@ -213,7 +211,7 @@ class CachingPdo extends PDO
         $this->txState->active      = false;
         $this->txState->dirtyTables = [];
         if ($result && $dirty !== []) {
-            $this->driver->invalidate(...$dirty);
+            CachingStatement::bumpSafely($this->driver, array_values($dirty));
         }
         return $result;
     }

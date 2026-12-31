@@ -10,7 +10,7 @@ use PDOException;
 use PDOStatement;
 
 /**
- * PDOStatement subclass that transparently caches SELECT results using tag-based invalidation.
+ * PDOStatement subclass that transparently caches SELECT results using version-based invalidation.
  *
  * Instantiated automatically by CachingPdo via PDO::ATTR_STATEMENT_CLASS.
  * Never constructed directly.
@@ -18,9 +18,9 @@ use PDOStatement;
  * Behaviour per statement type:
  *   SELECT  — checks the driver before executing; on a miss, executes, captures
  *             the full result set in a canonical form (column names + numeric
- *             rows) and caches it keyed by sql + params.
+ *             rows) and caches it keyed by sql + params + read tables' versions.
  *   WRITE   — INSERT/UPDATE/DELETE/REPLACE and DDL; executes normally, then
- *             invalidates all cache entries tagged with the affected table names.
+ *             bumps the versions of the affected tables.
  *   UNCACHEABLE — reads that are not a plain SELECT over application data (no
  *             tables, volatile functions, locking reads, catalog tables) pass
  *             through to PDO unchanged.
@@ -45,7 +45,7 @@ final class CachingStatement extends PDOStatement
      *
      * @var list<string>
      */
-    private const SYSTEM_TABLES = ['_query_cache', '_schema_state'];
+    private const SYSTEM_TABLES = ['_cache_entries', '_cache_versions', '_query_cache', '_table_version', '_schema_state'];
 
     /**
      * Fetch modes a cached result can reproduce row by row.
@@ -107,7 +107,7 @@ final class CachingStatement extends PDOStatement
     private ?array $hitParams = null;
 
     /**
-     * @param QueryCacheDriverInterface $driver        Tag-based cache driver.
+     * @param QueryCacheDriverInterface $driver        Cache driver.
      * @param int                       $defaultTtl    Cache entry TTL in seconds.
      * @param SqlTableExtractor         $extractor     SQL table-name parser.
      * @param TransactionState          $txState       Shared transaction coordination bag from CachingPdo.
@@ -187,11 +187,11 @@ final class CachingStatement extends PDOStatement
             return $result;
         }
 
-        // Write: execute and invalidate cache entries for affected tables.
+        // Write: execute, then bump the versions of affected tables.
         if ($info['is_write']) {
             $result = parent::execute($params);
             if ($result && $info['tables'] !== []) {
-                $this->driver->invalidate(...$info['tables']);
+                self::bumpSafely($this->driver, $info['tables']);
             }
             return $result;
         }
@@ -201,8 +201,16 @@ final class CachingStatement extends PDOStatement
             return parent::execute($params);
         }
 
-        $key    = $this->buildKey($this->queryString, $params ?? $this->currentBindings());
-        $cached = $this->driver->get($key);
+        // Versions are read before the query runs: a write racing with it bumps past them,
+        // so whatever this execution stores is unreachable once that write is visible.
+        try {
+            $versions = $this->driver->versions(...$info['tables']);
+            ksort($versions);
+            $key    = $this->buildKey($this->queryString, $params ?? $this->currentBindings(), $versions);
+            $cached = $this->driver->get($key);
+        } catch (\Exception) {
+            return parent::execute($params);
+        }
 
         if ($cached !== null && isset($cached['columns'], $cached['rows'])) {
             $this->serve($cached, $params);
@@ -215,11 +223,40 @@ final class CachingStatement extends PDOStatement
 
         $payload = $this->capture();
         if ($payload !== null) {
-            $this->driver->set($key, $payload, $this->defaultTtl, ...$info['tables']);
+            try {
+                $this->driver->set($key, $payload, $this->defaultTtl);
+            } catch (\Exception) {
+                // A failed store only costs a future miss.
+            }
             $this->serve($payload, $params);
         }
 
         return true;
+    }
+
+    /**
+     * Bumps table versions, swallowing driver failures.
+     *
+     * The application's write has already succeeded; failing it because the
+     * cache store is unavailable would report a false error. Entries cached
+     * before the write then stay reachable until they expire.
+     *
+     * @since 6.1.1
+     *
+     * @internal Shared with CachingPdo.
+     *
+     * @param QueryCacheDriverInterface $driver Cache driver.
+     * @param list<string>              $tables Written table names.
+     *
+     * @return void
+     */
+    public static function bumpSafely(QueryCacheDriverInterface $driver, array $tables): void
+    {
+        try {
+            $driver->bump(...$tables);
+        } catch (\Exception) {
+            // See docblock: a failed bump must not fail a successful write.
+        }
     }
 
     /**
@@ -610,18 +647,19 @@ final class CachingStatement extends PDOStatement
     }
 
     /**
-     * Builds a deterministic cache key from the SQL and its bound parameters.
+     * Builds a deterministic cache key from the SQL, its parameters and the read tables' versions.
      *
-     * No version numbers are embedded — invalidation is handled by tag deletion
-     * rather than key rotation, so the key remains stable across writes.
+     * A write bumps a table's version, which rotates the key of every query
+     * reading that table; entries under the old key are never read again.
      *
-     * @param  string        $sql
-     * @param  array<mixed>  $params
+     * @param  string             $sql      Statement SQL.
+     * @param  array<mixed>       $params   Effective parameters.
+     * @param  array<string, int> $versions Version per read table, sorted by table name.
      * @return string
      */
-    private function buildKey(string $sql, array $params): string
+    private function buildKey(string $sql, array $params, array $versions): string
     {
-        return md5($sql . '|' . serialize($params));
+        return md5($sql . '|' . serialize($params) . '|' . serialize($versions));
     }
 
     /**

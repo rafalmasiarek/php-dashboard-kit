@@ -10,6 +10,7 @@ use PHPUnit\Framework\TestCase;
 use rafalmasiarek\DashboardKit\Cache\CachingPdo;
 use rafalmasiarek\DashboardKit\Cache\CachingStatement;
 use rafalmasiarek\DashboardKit\Cache\Driver\ArrayQueryCacheDriver;
+use rafalmasiarek\DashboardKit\Cache\Driver\PdoQueryCacheDriver;
 use rafalmasiarek\DashboardKit\Tests\Cache\Fixtures\RecordingQueryCacheDriver;
 
 /**
@@ -299,13 +300,13 @@ final class CachingPdoTest extends TestCase
     }
 
     /**
-     * Asserts a cached entry is tagged with every table the query reads.
+     * Asserts the cache key depends on the versions of every table the query reads.
      *
      * @since 6.1.1
      *
      * @return void
      */
-    public function testEntryIsTaggedWithAllReadTables(): void
+    public function testKeyDependsOnVersionsOfAllReadTables(): void
     {
         $driver = new RecordingQueryCacheDriver();
         $pdo    = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
@@ -314,7 +315,122 @@ final class CachingPdoTest extends TestCase
         $stmt->execute();
         $stmt->fetchAll();
 
-        self::assertSame([['users', 'posts']], $driver->stored);
+        self::assertSame([['users', 'posts']], $driver->versionLookups);
+    }
+
+    /**
+     * Asserts a result computed before a racing write is never served after it.
+     *
+     * The write and its version bump land between the reader's query and the
+     * moment it stores the (now stale) result.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testRacingWriteNeverLeavesStaleEntryReachable(): void
+    {
+        $driver = new RecordingQueryCacheDriver();
+        $pdo    = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+        $writer = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+
+        $driver->beforeNextSet = static function () use ($writer): void {
+            $writer->prepare('UPDATE users SET name = ? WHERE id = 1')->execute(['ada']);
+        };
+
+        $stmt = $pdo->prepare('SELECT name FROM users ORDER BY id');
+        $stmt->execute();
+        self::assertSame(['ann', 'bob'], $stmt->fetchAll(PDO::FETCH_COLUMN));
+
+        $stmt->execute();
+        self::assertSame(['ada', 'bob'], $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /**
+     * Asserts a write through one connection invalidates reads cached by another sharing the store.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testWriteInvalidatesAcrossConnectionsSharingTheStore(): void
+    {
+        $driver = new ArrayQueryCacheDriver();
+        $reader = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+        $writer = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+        $names  = static fn(): array => $reader->query('SELECT name FROM users ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+
+        $names();
+        $writer->exec("UPDATE users SET name = 'ada' WHERE id = 1");
+
+        self::assertSame(['ada', 'bob'], $names());
+    }
+
+    /**
+     * Asserts reads and writes keep working while the cache store is unavailable.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testUnavailableStoreFallsBackToTheDatabase(): void
+    {
+        $driver = new RecordingQueryCacheDriver();
+        $pdo    = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+        $driver->failing = true;
+
+        $pdo->prepare('INSERT INTO users (name) VALUES (?)')->execute(['cid']);
+        $pdo->exec("UPDATE users SET name = 'ada' WHERE id = 1");
+        $pdo->beginTransaction();
+        $pdo->exec("UPDATE users SET name = 'bea' WHERE id = 2");
+        $pdo->commit();
+
+        self::assertSame(['ada', 'bea', 'cid'], $pdo->query('SELECT name FROM users ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /**
+     * Asserts a result is still served when only storing it fails.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testFailedStoreStillReturnsRows(): void
+    {
+        $driver = new RecordingQueryCacheDriver();
+        $pdo    = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+        $driver->beforeNextSet = static function () use ($driver): void {
+            $driver->failing = true;
+        };
+
+        $stmt = $pdo->prepare('SELECT name FROM users ORDER BY id');
+        $stmt->execute();
+
+        self::assertSame(['ann', 'bob'], $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /**
+     * Asserts lastInsertId() survives the cache's own statements when a database-backed driver is used.
+     *
+     * @since 6.1.1
+     *
+     * @return void
+     */
+    public function testLastInsertIdWithDatabaseBackedDriver(): void
+    {
+        $cacheDb = tempnam(sys_get_temp_dir(), 'dk-cache-store-');
+        $driver  = new PdoQueryCacheDriver(new PDO('sqlite:' . $cacheDb));
+        $pdo     = new CachingPdo('sqlite:' . $this->dbFile, '', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION], $driver);
+
+        try {
+            $pdo->query('SELECT name FROM users')->fetchAll();
+            $pdo->prepare('INSERT INTO users (name) VALUES (?)')->execute(['cid']);
+
+            self::assertSame('3', $pdo->lastInsertId());
+            self::assertSame(['ann', 'bob', 'cid'], $pdo->query('SELECT name FROM users ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+        } finally {
+            @unlink($cacheDb);
+        }
     }
 
     /**
