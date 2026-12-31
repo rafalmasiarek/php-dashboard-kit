@@ -1,5 +1,32 @@
 # Changelog
 
+## [7.0.0](https://github.com/rafalmasiarek/php-dashboard-kit/compare/v6.1.1...v7.0.0) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** PHP 8.2, psr/container 1.x and PHP-DI 6.x are no longer supported.
+* **cache:** the query cache is disabled unless query_cache.driver is set ('pdo', a driver class name or a Closure). pdo.raw is now an alias of PDO::class instead of a second connection; the PDO cache driver opens its own connection lazily.
+* **cache:** QueryCacheDriverInterface now exposes versions(), bump() and prune(); set() no longer takes tags and invalidate() is removed. PdoQueryCacheDriver stores data in _cache_entries/_cache_versions and accepts a lazy connection factory. SchemaStateManager no longer creates _query_cache/_table_version.
+
+### Features
+
+* **cache:** replace tag-based invalidation with per-table version counters ([10807d5](https://github.com/rafalmasiarek/php-dashboard-kit/commit/10807d542f76a281d4c0571bc9ed27eea9cd8963))
+* **cache:** select query cache driver via config and default to null ([99eb04d](https://github.com/rafalmasiarek/php-dashboard-kit/commit/99eb04d1840e0d95de570dd8805fe94488bb47e0))
+
+
+### Bug Fixes
+
+* **cache:** classify statements by leading keyword and skip volatile, locking and catalog reads ([d17534e](https://github.com/rafalmasiarek/php-dashboard-kit/commit/d17534ecf42f4f3591eb0b39a08c0a4f0a26810b))
+* **cache:** make cached results behave like live statements for every fetch API ([53acee7](https://github.com/rafalmasiarek/php-dashboard-kit/commit/53acee719bc9d83439c330417c56f0a7a95d54e4))
+* **deps:** raise minimum slim, slim-psr7 and twig versions to patched releases ([274035d](https://github.com/rafalmasiarek/php-dashboard-kit/commit/274035d3e0437077b436f1bde2a186b47b3433f8))
+* **deps:** require php-di 7.1.1 for PHP 8.3 without proxy-manager ([8711f52](https://github.com/rafalmasiarek/php-dashboard-kit/commit/8711f5296dc66458ce49c6ba1e94139ad6f6c13d))
+
+
+### Build System
+
+* **deps:** require PHP 8.3 and raise dependency floors ([e2d76d4](https://github.com/rafalmasiarek/php-dashboard-kit/commit/e2d76d4d797b1d575650f226653c31f78a52b66d))
+
 ## [6.1.1](https://github.com/rafalmasiarek/php-dashboard-kit/compare/v6.1.0...v6.1.1) (2026-12-31)
 
 
