@@ -24,7 +24,7 @@ use PDOStatement;
  *   UNCACHEABLE — reads that are not a plain SELECT over application data (no
  *             tables, volatile functions, locking reads, catalog tables) pass
  *             through to PDO unchanged.
- *   SYSTEM  — queries touching _query_cache or _schema_state are always passed
+ *   SYSTEM  — queries touching cache or schema-state system tables are always passed
  *             through to PDO unchanged (no caching, no invalidation).
  *   TRANSACTION-ACTIVE — bypasses cache entirely; write table names are appended to
  *             TransactionState::$dirtyTables for deferred invalidation on commit.
